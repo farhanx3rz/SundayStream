@@ -1,0 +1,228 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Deserialize)]
+pub struct NdjsonRequest {
+    #[serde(default)]
+    pub id: Value,
+    #[serde(default)]
+    pub cmd: String,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NdjsonReply<T: Serialize> {
+    pub id: Value,
+    pub ok: bool,
+    pub status: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl<T: Serialize> NdjsonReply<T> {
+    pub fn ok(id: Value, data: T) -> Self {
+        Self {
+            id,
+            ok: true,
+            status: 200,
+            data: Some(data),
+            error: None,
+        }
+    }
+}
+
+impl NdjsonReply<Value> {
+    pub fn err(id: Value, status: u16, msg: impl Into<String>) -> Self {
+        Self {
+            id,
+            ok: false,
+            status,
+            data: None,
+            error: Some(msg.into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct RectBounds {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl RectBounds {
+    pub fn width(self) -> i32 {
+        (self.right - self.left).max(2)
+    }
+
+    pub fn height(self) -> i32 {
+        (self.bottom - self.top).max(2)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayInfo {
+    pub id: String,
+    pub name: String,
+    pub width: i32,
+    pub height: i32,
+    pub pixel_width: i32,
+    pub pixel_height: i32,
+    pub refresh_rate: i32,
+    pub dpi: i32,
+    pub primary: bool,
+    pub is_virtual: bool,
+    pub gpu: String,
+    pub hdr: bool,
+    #[serde(skip_serializing)]
+    pub bounds: RectBounds,
+    #[serde(skip_serializing)]
+    pub hmonitor: isize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDiag {
+    pub id: String,
+    #[serde(rename = "displayID")]
+    pub display_id: String,
+    pub direct: bool,
+    pub connection_state: String,
+    pub ice_state: String,
+    pub width: i32,
+    pub height: i32,
+    pub fps: i32,
+    pub frames_encoded: u64,
+    pub hdr: bool,
+    pub connected_at_ms: u64,
+    pub bwe_target_bps: u32,
+    pub rtt_ms: f64,
+    pub loss_rate: f64,
+    pub nack_count: u64,
+    pub rtx_packets_sent: u64,
+    pub slab_drops: u64,
+    pub allow_input: bool,
+    pub bwe_scale_tier: i32,
+    pub encoder_implementation: String,
+    pub power_efficient_encoder: bool,
+    pub frame_width: i32,
+    pub frame_height: i32,
+    pub frames_per_second: i32,
+    pub total_encode_time: f64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub encoder: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub capture: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub color_convert: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error_code: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StunServer {
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaxSizeObj {
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub max_width: Option<i64>,
+    pub max_height: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfferPayload {
+    pub sdp: Option<String>,
+    #[serde(alias = "displayId")]
+    pub display_id: Option<String>,
+    #[serde(alias = "sessionID")]
+    pub session_id: Option<String>,
+    pub fps: Option<i64>,
+    pub max_bitrate_mbps: Option<f64>,
+    pub audio: Option<bool>,
+    pub show_cursor: Option<bool>,
+    pub allow_input: Option<bool>,
+    pub codec: Option<String>,
+    pub preferred_codec: Option<String>,
+    pub max_width: Option<i64>,
+    pub max_height: Option<i64>,
+    pub max_size: Option<MaxSizeObj>,
+    pub stun_server: Option<StunServer>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePayload {
+    #[serde(alias = "sessionID")]
+    pub session_id: Option<String>,
+    #[serde(alias = "displayID")]
+    pub display_id: Option<String>,
+    pub fps: Option<i64>,
+    pub update_bitrate: Option<bool>,
+    pub max_bitrate_mbps: Option<f64>,
+    pub show_cursor: Option<bool>,
+    pub allow_input: Option<bool>,
+    pub update_max_size: Option<bool>,
+    pub max_width: Option<i64>,
+    pub max_height: Option<i64>,
+    pub max_size: Option<MaxSizeObj>,
+}
+
+pub fn parse_fps(v: Option<i64>, default: i32) -> Result<i32, String> {
+    let Some(val) = v else {
+        return Ok(default);
+    };
+    match val {
+        30 | 60 | 90 | 120 => Ok(val as i32),
+        _ => Err("Unsupported frame rate".to_string()),
+    }
+}
+
+pub fn parse_bitrate_bps(mbps: Option<f64>) -> Result<u32, String> {
+    let Some(v) = mbps else {
+        return Ok(50_000_000);
+    };
+    if !v.is_finite() {
+        return Err("Expected finite bitrate limit".to_string());
+    }
+    let clamped = v.clamp(1.0, 50.0);
+    Ok((clamped as u32) * 1_000_000)
+}
+
+pub fn parse_max_size(
+    max_size: &Option<MaxSizeObj>,
+    update_max_size: Option<bool>,
+    max_w: Option<i64>,
+    max_h: Option<i64>,
+) -> Result<Option<(i32, i32)>, String> {
+    if let Some(obj) = max_size {
+        let w = obj.width.or(obj.max_width).ok_or("Invalid capture size")?;
+        let h = obj.height.or(obj.max_height).ok_or("Invalid capture size")?;
+        if (w == 0 && h == 0) || ((320..=16384).contains(&w) && (320..=16384).contains(&h)) {
+            return Ok(Some((w as i32, h as i32)));
+        }
+        return Err("Invalid capture size".to_string());
+    }
+    if update_max_size == Some(true) || (max_w.is_some() && max_h.is_some()) {
+        let w = max_w.unwrap_or(0);
+        let h = max_h.unwrap_or(0);
+        if (w == 0 && h == 0) || ((320..=16384).contains(&w) && (320..=16384).contains(&h)) {
+            return Ok(Some((w as i32, h as i32)));
+        }
+        return Err("Invalid capture size".to_string());
+    }
+    Ok(None)
+}
