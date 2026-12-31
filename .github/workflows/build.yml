@@ -13,6 +13,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Run unit tests
+        run: cargo test
       - name: Build release binary
         run: cargo build --release
       - name: Upload sunday_stream_host.exe

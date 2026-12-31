@@ -51,7 +51,7 @@ use crate::focus::TextFocusProbe;
 use crate::gpu_convert::GpuNv12Converter;
 use crate::input::InputInjector;
 use crate::protocol::{DisplayInfo, SessionDiag, StunServer};
-use crate::rtp_packetizer::{adaptive_playout_delay, packetize_annex_b};
+use crate::rtp_packetizer::{adaptive_playout_delay, is_keyframe, packetize_annex_b};
 
 const PLAYOUT_DELAY_URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
 
@@ -71,31 +71,130 @@ fn ntp_compact_now() -> u32 {
     (((ntp_secs & 0xFFFF) << 16) | ((frac >> 16) & 0xFFFF)) as u32
 }
 
+struct PendingFrame {
+    data: Vec<u8>,
+    rtp_ts_90k: u32,
+    is_keyframe: bool,
+}
+
+struct LatestFrameState {
+    pending: Option<PendingFrame>,
+    awaiting_keyframe: bool,
+    closed: bool,
+}
+
+struct PushOutcome {
+    dropped_count: u64,
+    request_keyframe: bool,
+}
+
 struct LatestFrameSlot {
-    pending: Mutex<Option<(Vec<u8>, u32)>>,
+    inner: Mutex<LatestFrameState>,
     notify: Notify,
 }
 
 impl LatestFrameSlot {
     fn new() -> Self {
         Self {
-            pending: Mutex::new(None),
+            inner: Mutex::new(LatestFrameState {
+                pending: None,
+                awaiting_keyframe: false,
+                closed: false,
+            }),
             notify: Notify::new(),
         }
     }
 
-    fn push(&self, data: Vec<u8>, rtp_ts_90k: u32) {
-        if let Ok(mut g) = self.pending.lock() {
-            *g = Some((data, rtp_ts_90k));
+    fn push(&self, data: Vec<u8>, rtp_ts_90k: u32, keyframe: bool) -> PushOutcome {
+        let mut should_notify = false;
+        let outcome = if let Ok(mut g) = self.inner.lock() {
+            if g.closed {
+                PushOutcome {
+                    dropped_count: 0,
+                    request_keyframe: false,
+                }
+            } else if keyframe {
+                let replaced = g
+                    .pending
+                    .replace(PendingFrame {
+                        data,
+                        rtp_ts_90k,
+                        is_keyframe: true,
+                    })
+                    .is_some();
+                g.awaiting_keyframe = false;
+                should_notify = true;
+                PushOutcome {
+                    dropped_count: u64::from(replaced),
+                    request_keyframe: false,
+                }
+            } else if g.awaiting_keyframe {
+                // Drop dependent P-frames until a fresh IDR arrives so the decoder never
+                // receives inter-frames referencing a dropped frame.
+                PushOutcome {
+                    dropped_count: 1,
+                    request_keyframe: true,
+                }
+            } else if let Some(prev) = &g.pending {
+                if prev.is_keyframe {
+                    // Keep the queued IDR intact; drop incoming P-frame and request a new IDR.
+                    g.awaiting_keyframe = true;
+                    PushOutcome {
+                        dropped_count: 1,
+                        request_keyframe: true,
+                    }
+                } else {
+                    // Overwriting a queued P-frame breaks the reference chain; drop both and
+                    // wait for a fresh IDR.
+                    g.pending = None;
+                    g.awaiting_keyframe = true;
+                    PushOutcome {
+                        dropped_count: 2,
+                        request_keyframe: true,
+                    }
+                }
+            } else {
+                g.pending = Some(PendingFrame {
+                    data,
+                    rtp_ts_90k,
+                    is_keyframe: false,
+                });
+                should_notify = true;
+                PushOutcome {
+                    dropped_count: 0,
+                    request_keyframe: false,
+                }
+            }
+        } else {
+            PushOutcome {
+                dropped_count: 0,
+                request_keyframe: false,
+            }
+        };
+        if should_notify {
+            self.notify.notify_one();
         }
-        self.notify.notify_one();
+        outcome
+    }
+
+    fn close(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.closed = true;
+            g.pending = None;
+        }
+        self.notify.notify_waiters();
     }
 
     async fn take(&self) -> Option<(Vec<u8>, u32)> {
         loop {
-            if let Ok(mut g) = self.pending.lock() {
-                if let Some(item) = g.take() {
-                    return Some(item);
+            {
+                if let Ok(mut g) = self.inner.lock() {
+                    if let Some(item) = g.pending.take() {
+                        return Some((item.data, item.rtp_ts_90k));
+                    }
+                    if g.closed {
+                        return None;
+                    }
                 }
             }
             self.notify.notified().await;
@@ -126,6 +225,7 @@ struct SharedState {
     color_convert_name: Arc<Mutex<String>>,
     error_msg: Arc<Mutex<String>>,
     nack_count: Arc<AtomicU64>,
+    slab_drops: Arc<AtomicU64>,
     rtt_ms_bits: Arc<AtomicU64>,
     loss_rate_bits: Arc<AtomicU64>,
     connected_at_ms: Arc<AtomicU64>,
@@ -337,6 +437,7 @@ impl StreamSession {
             color_convert_name: Arc::new(Mutex::new(String::new())),
             error_msg: Arc::new(Mutex::new(String::new())),
             nack_count: Arc::new(AtomicU64::new(0)),
+            slab_drops: Arc::new(AtomicU64::new(0)),
             rtt_ms_bits: Arc::new(AtomicU64::new(0)),
             loss_rate_bits: Arc::new(AtomicU64::new(0)),
             connected_at_ms: Arc::new(AtomicU64::new(0)),
@@ -901,7 +1002,7 @@ impl StreamSession {
             loss_rate: f64::from_bits(self.state.loss_rate_bits.load(Ordering::Relaxed)),
             nack_count: self.state.nack_count.load(Ordering::Relaxed),
             rtx_packets_sent: 0,
-            slab_drops: 0,
+            slab_drops: self.state.slab_drops.load(Ordering::Relaxed),
             allow_input: self.state.allow_input.load(Ordering::Acquire),
             bwe_scale_tier: self.state.bwe_scale_tier.load(Ordering::Relaxed),
             encoder_implementation: encoder.clone(),
@@ -931,7 +1032,7 @@ impl StreamSession {
 
     pub async fn close(&self) {
         self.state.closed.store(true, Ordering::Release);
-        self.frame_slot.notify.notify_waiters();
+        self.frame_slot.close();
         if let Ok(mut fp) = self.state.focus_probe.lock() {
             fp.take();
         }
@@ -952,15 +1053,14 @@ impl StreamSession {
     }
 }
 
-fn evaluate_bwe_hysteresis(
-    st: &SharedState,
+fn evaluate_bwe_hysteresis_at(
+    tier: i32,
+    bps: u32,
+    loss: f64,
+    now: Instant,
     down_since: &mut Option<Instant>,
     up_since: &mut Option<Instant>,
-) {
-    let tier = st.bwe_scale_tier.load(Ordering::Relaxed);
-    let bps = st.target_bps.load(Ordering::Relaxed);
-    let loss = f64::from_bits(st.loss_rate_bits.load(Ordering::Relaxed));
-
+) -> Option<i32> {
     let down_thresh = match tier {
         0 => 2_500_000,
         1 => 1_200_000,
@@ -969,13 +1069,12 @@ fn evaluate_bwe_hysteresis(
     };
     if tier < 3 && bps < down_thresh {
         *up_since = None;
-        let start = down_since.get_or_insert_with(Instant::now);
-        if start.elapsed() >= Duration::from_millis(2500) {
-            st.bwe_scale_tier.store(tier + 1, Ordering::Release);
-            st.force_keyframe.store(true, Ordering::Release);
+        let start = *down_since.get_or_insert(now);
+        if now.saturating_duration_since(start) >= Duration::from_millis(2500) {
             *down_since = None;
+            return Some(tier + 1);
         }
-        return;
+        return None;
     }
     *down_since = None;
 
@@ -986,16 +1085,30 @@ fn evaluate_bwe_hysteresis(
             _ => 3_200_000,
         };
         if bps >= up_thresh {
-            let start = up_since.get_or_insert_with(Instant::now);
-            if start.elapsed() >= Duration::from_millis(6000) {
-                st.bwe_scale_tier.store(tier - 1, Ordering::Release);
-                st.force_keyframe.store(true, Ordering::Release);
+            let start = *up_since.get_or_insert(now);
+            if now.saturating_duration_since(start) >= Duration::from_millis(6000) {
                 *up_since = None;
+                return Some(tier - 1);
             }
-            return;
+            return None;
         }
     }
     *up_since = None;
+    None
+}
+
+fn evaluate_bwe_hysteresis(
+    st: &SharedState,
+    down_since: &mut Option<Instant>,
+    up_since: &mut Option<Instant>,
+) {
+    let tier = st.bwe_scale_tier.load(Ordering::Relaxed);
+    let bps = st.target_bps.load(Ordering::Relaxed);
+    let loss = f64::from_bits(st.loss_rate_bits.load(Ordering::Relaxed));
+    if let Some(next_tier) = evaluate_bwe_hysteresis_at(tier, bps, loss, Instant::now(), down_since, up_since) {
+        st.bwe_scale_tier.store(next_tier, Ordering::Release);
+        st.force_keyframe.store(true, Ordering::Release);
+    }
 }
 
 fn compute_target_size(
@@ -1336,7 +1449,14 @@ fn run_video_loop(
                 state
                     .encode_seconds_bits
                     .store((prev + pkt.encode_seconds).to_bits(), Ordering::Relaxed);
-                frame_slot.push(pkt.data, rtp_ts_90k);
+                let kf_encoded = is_keyframe(codec, &pkt.data);
+                let outcome = frame_slot.push(pkt.data, rtp_ts_90k, kf_encoded);
+                if outcome.dropped_count > 0 {
+                    state.slab_drops.fetch_add(outcome.dropped_count, Ordering::Relaxed);
+                }
+                if outcome.request_keyframe {
+                    state.force_keyframe.store(true, Ordering::Release);
+                }
             }
         }
 
@@ -1384,4 +1504,111 @@ unsafe fn readback_gpu_bgra(
     }
     ctx.Unmap(&staging, 0);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn latest_frame_slot_normal_push_and_take() {
+        let slot = LatestFrameSlot::new();
+        let out = slot.push(vec![1, 2, 3], 9000, false);
+        assert_eq!(out.dropped_count, 0);
+        assert!(!out.request_keyframe);
+        assert_eq!(slot.take().await, Some((vec![1, 2, 3], 9000)));
+    }
+
+    #[tokio::test]
+    async fn latest_frame_slot_drops_broken_p_chain_until_keyframe() {
+        let slot = LatestFrameSlot::new();
+
+        // First P-frame queued
+        let o1 = slot.push(vec![1], 100, false);
+        assert_eq!(o1.dropped_count, 0);
+        assert!(!o1.request_keyframe);
+
+        // Second P-frame arrives before take -> breaks P-chain, requests keyframe
+        let o2 = slot.push(vec![2], 200, false);
+        assert_eq!(o2.dropped_count, 2);
+        assert!(o2.request_keyframe);
+
+        // Subsequent P-frame while awaiting keyframe is also suppressed
+        let o3 = slot.push(vec![3], 300, false);
+        assert_eq!(o3.dropped_count, 1);
+        assert!(o3.request_keyframe);
+
+        // Fresh keyframe clears awaiting_keyframe and is delivered
+        let o4 = slot.push(vec![9, 9], 400, true);
+        assert_eq!(o4.dropped_count, 0);
+        assert!(!o4.request_keyframe);
+        assert_eq!(slot.take().await, Some((vec![9, 9], 400)));
+    }
+
+    #[tokio::test]
+    async fn latest_frame_slot_preserves_queued_keyframe_when_p_frame_arrives() {
+        let slot = LatestFrameSlot::new();
+        let o1 = slot.push(vec![7, 7], 100, true);
+        assert!(!o1.request_keyframe);
+
+        let o2 = slot.push(vec![8, 8], 200, false);
+        assert_eq!(o2.dropped_count, 1);
+        assert!(o2.request_keyframe);
+
+        // The original IDR is still intact and delivered
+        assert_eq!(slot.take().await, Some((vec![7, 7], 100)));
+    }
+
+    #[tokio::test]
+    async fn latest_frame_slot_close_unblocks_waiter() {
+        let slot = Arc::new(LatestFrameSlot::new());
+        let slot_w = Arc::clone(&slot);
+        let h = tokio::spawn(async move { slot_w.take().await });
+        tokio::task::yield_now().await;
+        slot.close();
+        assert_eq!(h.await.unwrap(), None);
+    }
+
+    #[test]
+    fn compute_target_size_respects_tiers_and_even_bounds() {
+        assert_eq!(compute_target_size(2560, 1440, 0, 0, 0), (2560, 1440));
+        assert_eq!(compute_target_size(2560, 1440, 0, 0, 1), (1920, 1080));
+        assert_eq!(compute_target_size(2560, 1440, 0, 0, 2), (1280, 720));
+        assert_eq!(compute_target_size(2560, 1440, 0, 0, 3), (960, 540));
+        // User cap stricter than tier
+        assert_eq!(compute_target_size(2560, 1440, 1280, 720, 1), (1280, 720));
+        // Odd dimensions rounded down to even
+        let (w, h) = compute_target_size(1921, 1081, 0, 0, 0);
+        assert_eq!((w % 2, h % 2), (0, 0));
+    }
+
+    #[test]
+    fn evaluate_bwe_hysteresis_downscale_and_upscale() {
+        let t0 = Instant::now();
+        let mut down = None;
+        let mut up = None;
+
+        // Tier 0 -> 1 requires bps < 2_500_000 sustained for >= 2500ms
+        assert_eq!(evaluate_bwe_hysteresis_at(0, 1_500_000, 0.0, t0, &mut down, &mut up), None);
+        assert_eq!(
+            evaluate_bwe_hysteresis_at(0, 1_500_000, 0.0, t0 + Duration::from_millis(2400), &mut down, &mut up),
+            None
+        );
+        assert_eq!(
+            evaluate_bwe_hysteresis_at(0, 1_500_000, 0.0, t0 + Duration::from_millis(2500), &mut down, &mut up),
+            Some(1)
+        );
+
+        // Tier 1 -> 0 requires bps >= 3_200_000 and loss < 0.02 sustained for >= 6000ms
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!(evaluate_bwe_hysteresis_at(1, 3_500_000, 0.0, t1, &mut down, &mut up), None);
+        assert_eq!(
+            evaluate_bwe_hysteresis_at(1, 3_500_000, 0.0, t1 + Duration::from_millis(5900), &mut down, &mut up),
+            None
+        );
+        assert_eq!(
+            evaluate_bwe_hysteresis_at(1, 3_500_000, 0.0, t1 + Duration::from_millis(6000), &mut down, &mut up),
+            Some(0)
+        );
+    }
 }

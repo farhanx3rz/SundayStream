@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use openh264::encoder::{BitRate, Encoder as Oh264, EncoderConfig, FrameRate, UsageType};
-use openh264::formats::YUVBuffer;
+use openh264::formats::YUVSlices;
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::{
@@ -31,6 +31,15 @@ pub struct EncodedFrame {
     pub encode_seconds: f64,
 }
 
+unsafe fn free_mft_activates(ptr: *mut Option<IMFActivate>, count: u32) {
+    if !ptr.is_null() {
+        for i in 0..count as usize {
+            std::ptr::drop_in_place(ptr.add(i));
+        }
+        CoTaskMemFree(Some(ptr as *const _));
+    }
+}
+
 pub fn probe_hardware_hevc() -> bool {
     unsafe {
         let output_info = MFT_REGISTER_TYPE_INFO {
@@ -51,9 +60,7 @@ pub fn probe_hardware_hevc() -> bool {
         {
             return false;
         }
-        if !activates_ptr.is_null() {
-            CoTaskMemFree(Some(activates_ptr as *const _));
-        }
+        free_mft_activates(activates_ptr, count);
         count > 0
     }
 }
@@ -111,6 +118,7 @@ impl MfGpuAsyncEncoder {
             .map_err(|e| format!("MFTEnumEx hardware: {e}"))?;
 
             if count == 0 || activates_ptr.is_null() {
+                free_mft_activates(activates_ptr, count);
                 return Err("No hardware MFT found".into());
             }
 
@@ -155,7 +163,7 @@ impl MfGpuAsyncEncoder {
                     break;
                 }
             }
-            CoTaskMemFree(Some(activates_ptr as *const _));
+            free_mft_activates(activates_ptr, count);
 
             let (mft, dxgi_mgr, is_async) = selected.ok_or("No compatible D3D11 hardware MFT")?;
             let codec_api = mft.cast::<ICodecAPI>().ok();
@@ -276,10 +284,6 @@ impl MfGpuAsyncEncoder {
         (self.width, self.height)
     }
 
-    pub fn codec(&self) -> VideoCodec {
-        self.codec
-    }
-
     pub fn set_bitrate(&mut self, bps: u32) {
         let rate = bps.clamp(300_000, 50_000_000);
         if rate == self.bitrate_bps {
@@ -398,13 +402,19 @@ impl MfGpuAsyncEncoder {
             pEvents: std::mem::ManuallyDrop::new(None),
         }];
         let mut status = 0u32;
-        match self.mft.ProcessOutput(0, &mut out_buf, &mut status) {
+        let res = self.mft.ProcessOutput(0, &mut out_buf, &mut status);
+        // Take ownership of both ManuallyDrop COM pointers immediately before any early return
+        // so neither caller-allocated nor MFT-provided samples/events ever leak.
+        let sample = std::mem::ManuallyDrop::take(&mut out_buf[0].pSample);
+        let _events = std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents);
+
+        match res {
             Ok(()) => {}
             Err(e) if e.code().0 as u32 == 0xC00D6D72 => return Ok(Vec::new()),
             Err(e) => return Err(format!("ProcessOutput: {e}")),
         }
 
-        let Some(res_sample) = std::mem::ManuallyDrop::into_inner(out_buf[0].pSample.clone()) else {
+        let Some(res_sample) = sample else {
             return Ok(Vec::new());
         };
         let media_buf = res_sample
@@ -421,32 +431,52 @@ impl MfGpuAsyncEncoder {
     }
 }
 
+const OH264_ENCODER_OPTION_BITRATE: std::os::raw::c_int = 5;
+const OH264_ENCODER_OPTION_MAX_BITRATE: std::os::raw::c_int = 6;
+const OH264_SPATIAL_LAYER_0: std::os::raw::c_int = 0;
+const OH264_SPATIAL_LAYER_ALL: std::os::raw::c_int = 4;
+
+#[repr(C)]
+struct OpenH264BitrateInfo {
+    layer: std::os::raw::c_int,
+    bitrate: std::os::raw::c_int,
+}
+
 pub struct OpenH264Backend {
     encoder: Oh264,
     width: i32,
     height: i32,
     fps: i32,
     bitrate_bps: u32,
+    applied_bitrate_bps: u32,
+    initialized: bool,
     yuv_buf: Vec<u8>,
 }
 
 impl OpenH264Backend {
-    pub fn new(width: i32, height: i32, fps: i32, bitrate_bps: u32) -> Result<Self, String> {
-        let w = (width & !1).max(2);
-        let h = (height & !1).max(2);
+    fn build_oh264(fps: i32, bitrate_bps: u32) -> Result<Oh264, String> {
         let cfg = EncoderConfig::new()
             .bitrate(BitRate::from_bps(bitrate_bps.clamp(300_000, 25_000_000)))
             .max_frame_rate(FrameRate::from_hz(fps.clamp(1, 120) as f32))
             .usage_type(UsageType::ScreenContentRealTime);
-        let encoder = Oh264::with_api_config(openh264::OpenH264API::from_source(), cfg)
-            .map_err(|e| format!("OpenH264 init: {e:?}"))?;
+        Oh264::with_api_config(openh264::OpenH264API::from_source(), cfg)
+            .map_err(|e| format!("OpenH264 init: {e:?}"))
+    }
+
+    pub fn new(width: i32, height: i32, fps: i32, bitrate_bps: u32) -> Result<Self, String> {
+        let w = (width & !1).max(2);
+        let h = (height & !1).max(2);
+        let rate = bitrate_bps.clamp(300_000, 25_000_000);
+        let encoder = Self::build_oh264(fps, rate)?;
         let yuv_len = (w as usize * h as usize * 3) / 2;
         Ok(Self {
             encoder,
             width: w,
             height: h,
             fps,
-            bitrate_bps,
+            bitrate_bps: rate,
+            applied_bitrate_bps: rate,
+            initialized: false,
             yuv_buf: vec![0u8; yuv_len],
         })
     }
@@ -460,7 +490,98 @@ impl OpenH264Backend {
     }
 
     pub fn set_bitrate(&mut self, bps: u32) {
-        self.bitrate_bps = bps.clamp(300_000, 25_000_000);
+        let rate = bps.clamp(300_000, 25_000_000);
+        if rate == self.bitrate_bps && rate == self.applied_bitrate_bps {
+            return;
+        }
+        self.bitrate_bps = rate;
+        if !self.initialized {
+            if let Ok(enc) = Self::build_oh264(self.fps, rate) {
+                self.encoder = enc;
+                self.applied_bitrate_bps = rate;
+            }
+            return;
+        }
+        self.apply_live_bitrate(rate);
+    }
+
+    fn apply_live_bitrate(&mut self, rate: u32) {
+        let mut info_all = OpenH264BitrateInfo {
+            layer: OH264_SPATIAL_LAYER_ALL,
+            bitrate: rate as std::os::raw::c_int,
+        };
+        let mut info_l0 = OpenH264BitrateInfo {
+            layer: OH264_SPATIAL_LAYER_0,
+            bitrate: rate as std::os::raw::c_int,
+        };
+
+        let ok = unsafe {
+            let raw = self.encoder.raw_api();
+            if rate >= self.applied_bitrate_bps {
+                let r1 = raw.set_option(
+                    OH264_ENCODER_OPTION_MAX_BITRATE,
+                    (&mut info_all as *mut OpenH264BitrateInfo).cast(),
+                );
+                let r2 = raw.set_option(
+                    OH264_ENCODER_OPTION_MAX_BITRATE,
+                    (&mut info_l0 as *mut OpenH264BitrateInfo).cast(),
+                );
+                let r3 = raw.set_option(
+                    OH264_ENCODER_OPTION_BITRATE,
+                    (&mut info_all as *mut OpenH264BitrateInfo).cast(),
+                );
+                let r4 = raw.set_option(
+                    OH264_ENCODER_OPTION_BITRATE,
+                    (&mut info_l0 as *mut OpenH264BitrateInfo).cast(),
+                );
+                r1 == 0 && r2 == 0 && r3 == 0 && r4 == 0
+            } else {
+                let r1 = raw.set_option(
+                    OH264_ENCODER_OPTION_BITRATE,
+                    (&mut info_l0 as *mut OpenH264BitrateInfo).cast(),
+                );
+                let r2 = raw.set_option(
+                    OH264_ENCODER_OPTION_BITRATE,
+                    (&mut info_all as *mut OpenH264BitrateInfo).cast(),
+                );
+                let r3 = raw.set_option(
+                    OH264_ENCODER_OPTION_MAX_BITRATE,
+                    (&mut info_l0 as *mut OpenH264BitrateInfo).cast(),
+                );
+                let r4 = raw.set_option(
+                    OH264_ENCODER_OPTION_MAX_BITRATE,
+                    (&mut info_all as *mut OpenH264BitrateInfo).cast(),
+                );
+                r1 == 0 && r2 == 0 && r3 == 0 && r4 == 0
+            }
+        };
+
+        if ok {
+            self.applied_bitrate_bps = rate;
+        } else if let Ok(enc) = Self::build_oh264(self.fps, rate) {
+            self.encoder = enc;
+            self.initialized = false;
+            self.applied_bitrate_bps = rate;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn current_raw_bitrate(&mut self) -> Result<i32, i32> {
+        let mut info = OpenH264BitrateInfo {
+            layer: OH264_SPATIAL_LAYER_0,
+            bitrate: 0,
+        };
+        let rc = unsafe {
+            self.encoder.raw_api().get_option(
+                OH264_ENCODER_OPTION_BITRATE,
+                (&mut info as *mut OpenH264BitrateInfo).cast(),
+            )
+        };
+        if rc == 0 {
+            Ok(info.bitrate)
+        } else {
+            Err(rc)
+        }
     }
 
     pub fn encode_bgra(
@@ -480,11 +601,18 @@ impl OpenH264Backend {
         if force_keyframe {
             self.encoder.force_intra_frame();
         }
-        let yuv = YUVBuffer::from_vec(self.yuv_buf.clone(), w as usize, h as usize);
+        let wu = w as usize;
+        let hu = h as usize;
+        let y_len = wu * hu;
+        let uv_len = (wu / 2) * (hu / 2);
+        let (y_plane, rest) = self.yuv_buf.split_at(y_len);
+        let (u_plane, v_plane) = rest.split_at(uv_len);
+        let yuv = YUVSlices::new((y_plane, u_plane, v_plane), (wu, hu), (wu, wu / 2, wu / 2));
         let bs = self
             .encoder
             .encode(&yuv)
             .map_err(|e| format!("OpenH264 encode: {e:?}"))?;
+        self.initialized = true;
         let bytes = bs.to_vec();
         if bytes.is_empty() {
             return Ok(None);
@@ -558,3 +686,81 @@ const CODECAPI_AV_ENC_MPV_GOP_SIZE: windows::core::GUID =
     windows::core::GUID::from_u128(0x95641b60_0c9e_4f9b_a0ed_d969994a7188);
 const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: windows::core::GUID =
     windows::core::GUID::from_u128(0x398c1b98_8353_475a_9ef2_8f265d260345);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rtp_packetizer::is_keyframe;
+
+    fn synthetic_bgra_frame(w: i32, h: i32, seed: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let idx = (y * (w as usize) + x) * 4;
+                let s = seed as usize;
+                buf[idx] = ((x * 7 + y * 3 + s * 13) & 0xFF) as u8;
+                buf[idx + 1] = ((x * 11 ^ y * 5 ^ (s * 29)) & 0xFF) as u8;
+                buf[idx + 2] = ((x * 3 + y * 17 + s * 41) & 0xFF) as u8;
+                buf[idx + 3] = 255;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn openh264_encodes_valid_keyframe_and_resizes() {
+        let mut enc = OpenH264Backend::new(320, 180, 60, 2_000_000).expect("openh264 init");
+        let f0 = synthetic_bgra_frame(320, 180, 0);
+        let out0 = enc.encode_bgra(&f0, 320, 180, true).expect("encode 0").expect("frame 0");
+        assert!(is_keyframe(VideoCodec::H264, &out0.data));
+
+        let f1 = synthetic_bgra_frame(480, 270, 1);
+        let out1 = enc.encode_bgra(&f1, 480, 270, false).expect("encode resize").expect("frame 1");
+        assert!(!out1.data.is_empty());
+        assert_eq!(enc.dimensions(), (480, 270));
+    }
+
+    #[test]
+    fn openh264_set_bitrate_updates_running_encoder() {
+        let mut enc = OpenH264Backend::new(320, 180, 60, 4_000_000).expect("openh264 init");
+
+        // Pre-init bitrate update
+        enc.set_bitrate(3_500_000);
+        assert_eq!(enc.bitrate_bps, 3_500_000);
+
+        let mut high_bytes = 0usize;
+        for i in 0..15u32 {
+            let bgra = synthetic_bgra_frame(320, 180, i);
+            if let Some(pkt) = enc.encode_bgra(&bgra, 320, 180, i == 0).expect("encode high") {
+                if i >= 5 {
+                    high_bytes += pkt.data.len();
+                }
+            }
+        }
+
+        // Live drop to 300 kbps on the running encoder
+        enc.set_bitrate(300_000);
+        assert_eq!(enc.current_raw_bitrate(), Ok(300_000));
+
+        let mut low_bytes = 0usize;
+        for i in 15..35u32 {
+            let bgra = synthetic_bgra_frame(320, 180, i);
+            if let Some(pkt) = enc.encode_bgra(&bgra, 320, 180, false).expect("encode low") {
+                if i >= 20 {
+                    low_bytes += pkt.data.len();
+                }
+            }
+        }
+        let avg_high = high_bytes / 10;
+        let avg_low = low_bytes / 15;
+        assert!(avg_high > 0, "expected non-zero high bitrate output");
+        assert!(
+            avg_low < avg_high,
+            "expected lower bitrate avg_low ({avg_low}) < avg_high ({avg_high})"
+        );
+
+        // Live increase back to 2 Mbps
+        enc.set_bitrate(2_000_000);
+        assert_eq!(enc.current_raw_bitrate(), Ok(2_000_000));
+    }
+}

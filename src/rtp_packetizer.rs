@@ -71,6 +71,19 @@ pub fn split_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
     nalus
 }
 
+pub fn is_keyframe(codec: VideoCodec, annex_b: &[u8]) -> bool {
+    split_annex_b_nalus(annex_b).into_iter().any(|nalu| match codec {
+        VideoCodec::H264 => !nalu.is_empty() && (nalu[0] & 0x1F) == 5,
+        VideoCodec::H265 => {
+            if nalu.len() < 2 {
+                return false;
+            }
+            let nal_type = (nalu[0] >> 1) & 0x3F;
+            (16..=21).contains(&nal_type)
+        }
+    })
+}
+
 pub fn packetize_annex_b(
     codec: VideoCodec,
     annex_b: &[u8],
@@ -249,5 +262,110 @@ fn packetize_h265_nalus(nalus: &[&[u8]], out: &mut Vec<Vec<u8>>) {
             }
         }
         idx += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_annex_b_handles_3_and_4_byte_start_codes() {
+        let stream = [
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f,
+            0, 0, 1, 0x68, 0xce, 0x3c, 0x80,
+            0, 0, 0, 1, 0x65, 0x88, 0x84,
+        ];
+        let nalus = split_annex_b_nalus(&stream);
+        assert_eq!(nalus.len(), 3);
+        assert_eq!(nalus[0], &[0x67, 0x42, 0x00, 0x1f]);
+        assert_eq!(nalus[1], &[0x68, 0xce, 0x3c, 0x80]);
+        assert_eq!(nalus[2], &[0x65, 0x88, 0x84]);
+        assert!(split_annex_b_nalus(&[]).is_empty());
+    }
+
+    #[test]
+    fn is_keyframe_detects_h264_and_h265_irap() {
+        let h264_idr = [0, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x65, 0x88];
+        let h264_p = [0, 0, 0, 1, 0x41, 0x9a, 0x22];
+        assert!(is_keyframe(VideoCodec::H264, &h264_idr));
+        assert!(!is_keyframe(VideoCodec::H264, &h264_p));
+
+        let h265_idr = [0, 0, 0, 1, (19 << 1), 0x01, 0xaa];
+        let h265_cra = [0, 0, 1, (21 << 1), 0x01, 0xbb];
+        let h265_trail = [0, 0, 0, 1, (1 << 1), 0x01, 0xcc];
+        assert!(is_keyframe(VideoCodec::H265, &h265_idr));
+        assert!(is_keyframe(VideoCodec::H265, &h265_cra));
+        assert!(!is_keyframe(VideoCodec::H265, &h265_trail));
+    }
+
+    #[test]
+    fn packetize_h264_stap_a_and_fua_fragmentation() {
+        let mut frame = vec![
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f, // SPS
+            0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, // PPS
+            0, 0, 0, 1, 0x65, // IDR header
+        ];
+        frame.extend(vec![0xAB; 2500]);
+
+        let mut seq = 65535u16;
+        let pkts = packetize_annex_b(VideoCodec::H264, &frame, 90_000, &mut seq);
+        assert!(pkts.len() >= 4);
+        assert_eq!(pkts[0].payload[0] & 0x1F, 24); // STAP-A
+        assert_eq!(pkts[0].header.sequence_number, 65535);
+        assert_eq!(pkts[1].header.sequence_number, 0);
+        assert_eq!(seq, (pkts.len() as u16).wrapping_sub(1));
+
+        // Check FU-A headers and MTU bound
+        for (i, pkt) in pkts[1..].iter().enumerate() {
+            assert!(pkt.payload.len() <= MAX_RTP_PAYLOAD);
+            assert_eq!(pkt.payload[0] & 0x1F, 28);
+            assert_eq!(pkt.payload[1] & 0x1F, 5);
+            let is_start = (pkt.payload[1] & 0x80) != 0;
+            let is_end = (pkt.payload[1] & 0x40) != 0;
+            assert_eq!(is_start, i == 0);
+            assert_eq!(is_end, i + 2 == pkts.len());
+            assert_eq!(pkt.header.marker, i + 2 == pkts.len());
+        }
+        assert!(!pkts[0].header.marker);
+    }
+
+    #[test]
+    fn packetize_h265_ap_and_fu_fragmentation() {
+        let mut frame = vec![
+            0, 0, 0, 1, (32 << 1), 0x01, 0x11, 0x22, // VPS
+            0, 0, 0, 1, (33 << 1), 0x01, 0x33, 0x44, // SPS
+            0, 0, 0, 1, (34 << 1), 0x01, 0x55, 0x66, // PPS
+            0, 0, 0, 1, (19 << 1), 0x01, // IDR_W_RADL
+        ];
+        frame.extend(vec![0xCD; 2500]);
+
+        let mut seq = 10u16;
+        let pkts = packetize_annex_b(VideoCodec::H265, &frame, 180_000, &mut seq);
+        assert!(pkts.len() >= 4);
+        assert_eq!((pkts[0].payload[0] >> 1) & 0x3F, 48); // AP
+        for (i, pkt) in pkts[1..].iter().enumerate() {
+            assert!(pkt.payload.len() <= MAX_RTP_PAYLOAD);
+            assert_eq!((pkt.payload[0] >> 1) & 0x3F, 49); // FU
+            assert_eq!(pkt.payload[2] & 0x3F, 19);
+            assert_eq!((pkt.payload[2] & 0x80) != 0, i == 0);
+            assert_eq!((pkt.payload[2] & 0x40) != 0, i + 2 == pkts.len());
+            assert_eq!(pkt.header.marker, i + 2 == pkts.len());
+        }
+    }
+
+    #[test]
+    fn adaptive_playout_delay_buckets() {
+        let d0 = adaptive_playout_delay(2.0, 0.0);
+        assert_eq!((d0.min_delay, d0.max_delay), (0, 0));
+
+        let d1 = adaptive_playout_delay(15.0, 0.01);
+        assert_eq!((d1.min_delay, d1.max_delay), (0, 2));
+
+        let d2 = adaptive_playout_delay(45.0, 0.02);
+        assert_eq!((d2.min_delay, d2.max_delay), (1, 8));
+
+        let d3 = adaptive_playout_delay(80.0, 0.05);
+        assert_eq!((d3.min_delay, d3.max_delay), (2, 15));
     }
 }

@@ -226,3 +226,70 @@ pub fn parse_max_size(
     }
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_fps_validates_supported_rates() {
+        assert_eq!(parse_fps(None, 120), Ok(120));
+        for fps in [30, 60, 90, 120] {
+            assert_eq!(parse_fps(Some(fps), 60), Ok(fps as i32));
+        }
+        assert!(parse_fps(Some(45), 60).is_err());
+        assert!(parse_fps(Some(240), 60).is_err());
+    }
+
+    #[test]
+    fn parse_bitrate_bps_clamps_and_rejects_non_finite() {
+        assert_eq!(parse_bitrate_bps(None), Ok(50_000_000));
+        assert_eq!(parse_bitrate_bps(Some(0.2)), Ok(1_000_000));
+        assert_eq!(parse_bitrate_bps(Some(12.0)), Ok(12_000_000));
+        assert_eq!(parse_bitrate_bps(Some(999.0)), Ok(50_000_000));
+        assert!(parse_bitrate_bps(Some(f64::NAN)).is_err());
+        assert!(parse_bitrate_bps(Some(f64::INFINITY)).is_err());
+    }
+
+    #[test]
+    fn parse_max_size_supports_object_and_flat_fields() {
+        let obj = Some(MaxSizeObj {
+            width: Some(1920),
+            height: Some(1080),
+            max_width: None,
+            max_height: None,
+        });
+        assert_eq!(parse_max_size(&obj, None, None, None), Ok(Some((1920, 1080))));
+        assert_eq!(parse_max_size(&None, Some(true), Some(1280), Some(720)), Ok(Some((1280, 720))));
+        assert_eq!(parse_max_size(&None, Some(true), Some(0), Some(0)), Ok(Some((0, 0))));
+        assert!(parse_max_size(&None, Some(true), Some(100), Some(100)).is_err());
+    }
+
+    #[test]
+    fn payload_deserialization_handles_id_aliases() {
+        let offer: OfferPayload = serde_json::from_value(json!({
+            "sdp": "v=0",
+            "displayId": "display-0",
+            "sessionID": "sess-1",
+            "fps": 60,
+            "maxBitrateMbps": 15,
+            "stunServer": { "host": "127.0.0.1", "port": 3478 }
+        }))
+        .unwrap();
+        assert_eq!(offer.display_id.as_deref(), Some("display-0"));
+        assert_eq!(offer.session_id.as_deref(), Some("sess-1"));
+        assert_eq!(offer.stun_server.as_ref().map(|s| s.port), Some(3478));
+
+        let upd: UpdatePayload = serde_json::from_value(json!({
+            "sessionId": "sess-2",
+            "displayID": "display-1",
+            "updateBitrate": true,
+            "maxBitrateMbps": 8
+        }))
+        .unwrap();
+        assert_eq!(upd.session_id.as_deref(), Some("sess-2"));
+        assert_eq!(upd.display_id.as_deref(), Some("display-1"));
+        assert_eq!(upd.update_bitrate, Some(true));
+    }
+}
