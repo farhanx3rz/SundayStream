@@ -454,8 +454,10 @@ impl StreamSession {
         registry = register_default_interceptors(registry, &mut me)
             .map_err(|e| format!("register_default_interceptors: {e}"))?;
 
+        let (ice_servers, has_stun, has_turn) = build_rtc_ice_servers(stun_server, ice_servers_cfg);
+
         let mut se = SettingEngine::default();
-        se.set_include_loopback_candidate(true);
+        se.set_include_loopback_candidate(!has_stun && !has_turn);
         // Disable mDNS (.local) queries/gathering so browser .local candidates never stall ICE/DTLS.
         se.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
 
@@ -464,8 +466,6 @@ impl StreamSession {
             .with_interceptor_registry(registry)
             .with_setting_engine(se)
             .build();
-
-        let (ice_servers, has_stun, has_turn) = build_rtc_ice_servers(stun_server, ice_servers_cfg);
 
         let config = RTCConfiguration {
             ice_servers,
@@ -891,11 +891,11 @@ impl StreamSession {
             .map_err(|e| format!("spawn video thread: {e}"))?;
 
         let (settle_ms, max_gather_ms) = if has_turn {
-            (60u64, 1200u64)
+            (30u64, 800u64)
         } else if has_stun {
-            (50u64, 600u64)
+            (30u64, 500u64)
         } else {
-            (25u64, 250u64)
+            (20u64, 250u64)
         };
 
         // Fast ICE gathering: complete shortly after target candidate arrives, or at cap
