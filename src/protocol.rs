@@ -116,7 +116,6 @@ pub struct SessionDiag {
     pub rtt_ms: f64,
     pub loss_rate: f64,
     pub nack_count: u64,
-    pub rtx_packets_sent: u64,
     pub slab_drops: u64,
     pub allow_input: bool,
     pub bwe_scale_tier: i32,

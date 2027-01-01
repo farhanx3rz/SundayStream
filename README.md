@@ -15,18 +15,18 @@
 
 ## Demos
 
-### Live WebRTC Stream Capture (`1280×720 @ 60 FPS`)
-Real decoded video stream captured from `sunday_stream_host.exe` into Microsoft Edge over WebRTC using [`bench/webrtc_e2e_bench.py`](bench/webrtc_e2e_bench.py):
+### Remote Control (Host Desktop vs. WebRTC Client)
+Real side-by-side recording of remote click, keyboard typing, and window drag sent over the WebRTC `"input"` DataChannel and injected via Win32 `SendInput` ([`bench/results/remote_control_demo.json`](bench/results/remote_control_demo.json)):
 
 <div align="center">
-  <img src="assets/live-demo.gif" alt="SundayStream Live WebRTC Stream Capture in Microsoft Edge" width="860" />
+  <img src="assets/demo.gif?v=p3" alt="SundayStream Real Remote Control Side-by-Side (Host Desktop vs WebRTC Client)" width="860" />
 </div>
 
-### Pipeline Architecture Overview
-Animated diagram of the 4-stage zero-copy GPU capture/encode path and DataChannel input flow:
+### Live View Connect & Stream (`1280×720 @ 60 FPS`, `15 Mbps` Cap)
+Real recording from clicking **Live View** through WebRTC negotiation into live moving `1280×720 @ 60 FPS` H.264 video, with all HUD metrics sampled from `getStats()` and `session_diag` ([`bench/results/live_demo_stream.json`](bench/results/live_demo_stream.json)):
 
 <div align="center">
-  <img src="assets/demo.gif" alt="SundayStream Pipeline Architecture Diagram" width="860" />
+  <img src="assets/live-demo.gif?v=p3" alt="SundayStream Live View Connect and 1280x720 60 FPS WebRTC Stream" width="860" />
 </div>
 
 ---
@@ -35,20 +35,20 @@ Animated diagram of the 4-stage zero-copy GPU capture/encode path and DataChanne
 
 **SundayStream** (`sunday_stream_host`) is a standalone, permissively licensed (`MIT OR Apache-2.0`) Windows remote desktop streaming engine written in **Rust**. It captures the desktop directly into GPU memory via **DXGI Desktop Duplication**, performs BT.709 color conversion on the GPU with **`ID3D11VideoProcessor`**, encodes **H.264 / H.265 (HEVC)** asynchronously using **Windows Media Foundation**, and streams video, **WASAPI Opus audio**, and bidirectional input over **WebRTC**.
 
-Controlled via a simple **stdin/stdout NDJSON IPC protocol**, it runs as a self-contained headless binary behind any backend, desktop wrapper, or remote-access agent.
+Controlled via a **stdin/stdout NDJSON IPC protocol**, it runs as a headless binary behind an authenticated backend or desktop/mobile wrapper.
 
 ---
 
 ## Key Capabilities
 
-- **Zero-Copy GPU Capture (`capture.rs`)** — Captures desktop frames directly as `ID3D11Texture2D` via DXGI Desktop Duplication with `AccumulatedFrames` draining and static-desktop GDI seeding.
+- **Zero-Copy GPU Capture (`capture.rs`)** — Captures desktop frames directly as `ID3D11Texture2D` via DXGI Desktop Duplication with `AccumulatedFrames` draining and GDI fallback/seeding.
 - **GPU Color Conversion (`gpu_convert.rs`)** — Converts RGB desktop surfaces to `DXGI_FORMAT_NV12` (BT.709) on the GPU using `ID3D11VideoProcessor` backed by a 4-slot texture ring buffer.
-- **Async Hardware Video Encoding (`encoder.rs`)** — Uses `IMFDXGIDeviceManager` + `MFCreateDXGISurfaceBuffer` for asynchronous hardware H.264 and H.265/HEVC encoding with live bitrate updates and an automatic **OpenH264** CPU fallback (including live `ENCODER_OPTION_BITRATE` / `ENCODER_OPTION_MAX_BITRATE` adaptation).
-- **Corruption-Free Low-Latency RTP (`rtp_packetizer.rs`, `session.rs`)** — Custom RFC 6184 (H.264 STAP-A/FU-A) and RFC 7798 (H.265 AP/FU) packetization over `TrackLocalStaticRTP`, `playout-delay: 0` RTP header extension, and a 1-slot frame queue that preserves queued keyframes and requests an IDR whenever an unsent P-frame is dropped.
-- **Adaptive Congestion Control & Fast ICE (`session.rs`)** — Monitors RTCP `ReceiverReport` RTT/loss and REMB with AIMD bitrate control, hysteresis resolution scaling (`2.5s` down / `6s` up), and fast ICE completion (`80 ms` after target `host`/`srflx` candidate, `600 ms` cap).
+- **Async Hardware Video Encoding (`encoder.rs`)** — Uses `IMFDXGIDeviceManager` + `MFCreateDXGISurfaceBuffer` for asynchronous hardware H.264 and H.265/HEVC encoding with `ICodecAPI` rate-control (CBR on AMD, PeakConstrainedVBR on NVIDIA/Intel), live bitrate updates, and an automatic **OpenH264** CPU fallback.
+- **Low-Latency RTP & Frame Slot (`rtp_packetizer.rs`, `session.rs`)** — Custom RFC 6184 (H.264 STAP-A/FU-A) and RFC 7798 (H.265 AP/FU) packetization over `TrackLocalStaticRTP`, adaptive `playout-delay` RTP header extension (`0/0` on `<= 5 ms` RTT & `< 1%` loss, stepping up to `0/2`, `1/8`, `2/15` as RTT/loss increase), and a 1-slot frame queue that preserves queued keyframes and requests an IDR whenever an unsent P-frame is dropped.
+- **Adaptive Congestion Control & Fast ICE (`session.rs`)** — Monitors RTCP `ReceiverReport` RTT/loss and REMB with AIMD bitrate control, hysteresis resolution scaling (`2.5s` down / `6s` up), mDNS `.local` disabled on `SettingEngine` to avoid resolution stalls, trickle ICE (`ice_candidate`), and configurable STUN/TURN `iceServers`.
 - **OS Timer & Power Hygiene (`main.rs`, `session.rs`)** — Configures `timeBeginPeriod(1)` and Windows 11 `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` for consistent frame pacing.
-- **Remote Input & Focus Detection (`input.rs`, `focus.rs`)** — Injects mouse, keyboard, touch, and native **`PT_PEN` stylus** events via `CreateSyntheticPointerDevice`, plus a 40 ms debounced COM MTA **`IUIAutomation`** text-focus probe (`0x17`).
-- **Resilient System Audio (`audio.rs`)** — Captures system audio via **WASAPI loopback**, encodes with **Opus (`48 kHz`)**, and auto-recovers on `AUDCLNT_E_DEVICE_INVALIDATED`.
+- **Remote Input & Focus Detection (`input.rs`, `focus.rs`)** — Injects mouse, keyboard (scancode + Unicode), and native **`PT_PEN` stylus** events via `CreateSyntheticPointerDevice` (with mouse fallback), plus a 40 ms debounced COM MTA **`IUIAutomation`** text-focus probe (`0x17`).
+- **Resilient System Audio (`audio.rs`)** — Captures system audio via **WASAPI loopback**, encodes with **Opus (`48 kHz` stereo)**, propagates `AUDCLNT_E_DEVICE_INVALIDATED` / `AUDCLNT_E_SERVICE_NOT_RUNNING` errors for automatic restart, and reopens automatically when the Windows default render device changes.
 
 ---
 
@@ -60,46 +60,71 @@ flowchart LR
     B --> C["D3D11VideoProcessor<br/>(RGB -> NV12 Ring)"]
     C --> D["Media Foundation<br/>(Async H.264 / H.265)"]
     D --> E["RTP Packetizer<br/>(RFC 6184 / 7798)"]
-    E --> F["WebRTC Session<br/>(playout-delay: 0)"]
+    E --> F["WebRTC Session<br/>(Adaptive playout-delay)"]
     G["WASAPI Loopback"] --> H["Opus 48 kHz"] --> F
     F <--> I["Remote Client<br/>(Browser / Mobile)"]
-    I --> J["DataChannel<br/>(Mouse / Key / PT_PEN)"] --> K["Win32 Input Injection"]
+    I --> J["DataChannel<br/>(Mouse / Keyboard / PT_PEN)"] --> K["Win32 Input Injection"]
     L["UIA TextFocusProbe"] --> F
 ```
 
 ---
 
-## Reproducible Sustained Benchmark
+## Reproducible Benchmarks
 
-Measured over a **10.01-second** sustained `1280×720 @ 60 FPS` session streaming a live fullscreen 60 FPS motion target into Microsoft Edge via [`bench/webrtc_e2e_bench.py`](bench/webrtc_e2e_bench.py):
+All streaming numbers below come from [`bench/results/live_demo_stream.json`](bench/results/live_demo_stream.json) recorded at commit `9a1d50c` on `AMD Radeon RX 9060 XT` / `Windows-11-10.0.26300-SP0` over `loopback` (`1280×720 @ 60 FPS`, `15 Mbps` cap).
+
+> **Note:** `Avg Host Encode Time` measures GPU encode duration only and `Avg Network RTT` measures WebRTC transport round-trip time only; neither is total input-to-display latency.
 
 | Metric | Measured Result |
 | :--- | :--- |
-| **Measurement Window** | `10.01 s` |
-| **Resolution / Target FPS** | `1280×720 @ 60 FPS` |
-| **Time to First Frame (cold Edge + DTLS)** | `8966.6 ms` |
-| **Decoded Frames (10s window)** | `591` |
-| **Dropped Frames** | `1` |
-| **Sustained Client FPS** | `59.0 FPS` |
-| **Host Frames Encoded** | `595` |
-| **Avg Host Encode Time** | `4.74 ms / frame` |
-| **Avg Stream Bitrate** | `29.57 Mbps` |
-| **Avg RTP Jitter** | `1.0 ms` |
+| **Sustained Measurement Window** | `10.26 s` |
+| **Resolution / Target FPS / Bitrate Cap** | `1280×720 @ 60 FPS` (`15 Mbps` cap) |
+| **Cold-Edge Time to First Frame (single session)** | `940.1 ms` |
+| **Decoded Frames / Dropped Frames (10.26s)** | `608` / `1` |
+| **Sustained Client FPS** | `59.3 FPS` |
+| **Host Frames Encoded** | `855` |
+| **Avg Host Encode Time** | `4.53 ms / frame` |
+| **Avg Stream Bitrate** | `14.89 Mbps` |
+| **Avg RTP Jitter** | `0.7 ms` |
+| **Avg Network RTT (loopback)** | `0.0 ms` |
+| **Selected Candidate Pair** | `host/host` |
 | **Frame Queue Drops (`slabDrops`)** | `0` |
-| **Capture / Color / Encoder** | `dxgi` / `d3d11_video_processor` / `h264_mf_hardware` |
+| **Capture / Color / Encoder / Codec** | `dxgi` / `d3d11_video_processor` / `h264_mf_hardware` / `video/H264` |
+
+### Connection Time (10-Run Median, [`bench/connect_bench.py`](bench/connect_bench.py))
+
+| Path | Offer → Answer (Median) | ICE + DTLS Connected (Median) | First Frame Shown (Median / P95) |
+| :--- | :--- | :--- | :--- |
+| **LAN (`loopback`)** | `42.5 ms` | `47.2 ms` | `215.2 ms` / `927.0 ms` |
+| **STUN (`stun.l.google.com:19302`)** | `157.0 ms` | `163.3 ms` | `299.8 ms` / `1009.7 ms` |
 
 ### Reproduce Locally
 
 ```powershell
-# 1. Run Rust unit tests (17 tests)
+# 1. Run Rust unit tests
 cargo test
 
 # 2. Build release binary
 cargo build --release
 
 # 3. Run 10-second WebRTC E2E benchmark in Microsoft Edge (requires Playwright + Pillow)
-python bench/webrtc_e2e_bench.py --duration 10 --fps 60 --width 1280 --height 720 --motion-window
+python bench/webrtc_e2e_bench.py --duration 10 --fps 60 --width 1280 --height 720 --bitrate-mbps 15 --motion-window
+
+# 4. Run 10-run connection-time benchmark (LAN and STUN)
+python bench/connect_bench.py --runs 10
+python bench/connect_bench.py --runs 10 --stun stun.l.google.com:19302
+
+# 5. Re-record both demo GIFs and save raw JSON results
+python bench/record_demos.py
 ```
+
+---
+
+## Security & Known Limitations
+
+- **No built-in authentication yet:** Standalone `sunday_stream_host.exe` currently reports `authRequired: false` in `status` and defaults `allowInput: true` on `offer`. It is designed to run behind an authenticated control plane (such as Sunday's backend + worker WebSocket) and must not have its stdin/stdout IPC exposed directly to untrusted callers. Host-level authentication/pairing is scheduled for **Stage P5**.
+- **TURN support status:** The host accepts configurable STUN and TURN `iceServers` (`urls`, `username`, `credential`), verified by unit tests, but no TURN server is bundled and live TURN relay traversal has not yet been benchmarked against a deployed TURN server.
+- **No native multi-touch (`PT_TOUCH`) handler:** `src/input.rs` implements mouse, keyboard, and `PT_PEN` stylus injection; native multi-touch injection is not yet implemented.
 
 ---
 
@@ -118,13 +143,16 @@ SundayStream/
 │   ├── rtp_packetizer.rs       # RFC 6184 (H.264) & RFC 7798 (H.265) RTP packetizer
 │   ├── session.rs              # WebRTC PeerConnection, BWE/AIMD, 1-slot frame pipeline
 │   ├── audio.rs                # WASAPI loopback capture & Opus encoding w/ recovery
-│   ├── input.rs                # Mouse, keyboard, touch & PT_PEN synthetic stylus injection
+│   ├── input.rs                # Mouse, keyboard & PT_PEN synthetic stylus injection
 │   └── focus.rs                # Debounced UIAutomation text-focus probe
 ├── bench/
-│   └── webrtc_e2e_bench.py     # Reproducible Edge WebRTC E2E benchmark & GIF recorder
+│   ├── webrtc_e2e_bench.py     # Reproducible Edge WebRTC sustained E2E benchmark
+│   ├── connect_bench.py        # 10-run correlated connection-time benchmark
+│   ├── record_demos.py         # Real-session GIF & JSON recorder
+│   └── results/                # Raw benchmark & demo recording JSON outputs
 ├── assets/
-│   ├── live-demo.gif           # Real WebRTC stream recording
-│   └── demo.gif                # Pipeline architecture diagram
+│   ├── demo.gif                # Real side-by-side remote control recording
+│   └── live-demo.gif           # Real Live View connect & stream recording
 └── .github/workflows/build.yml # Windows CI test & release build workflow
 ```
 
@@ -136,10 +164,11 @@ SundayStream/
 
 | Command | Payload Fields | Purpose |
 | :--- | :--- | :--- |
-| `status` | `{}` | Returns host version, monitors (`displays`), `hostIps`, `hevcSupported`, `codecs`, and active `sessions`. |
+| `status` | `{}` | Returns host version, `processReadyAtMs`, monitors (`displays`), `hostIps`, `hevcSupported`, `codecs`, `authRequired`, and active `sessions`. |
 | `control_state` | `method` (`"GET"` \| `"POST"`) | Queries active session state (`"GET"`), or closes all active sessions (`"POST"`). |
-| `offer` | `sdp`, optional `sessionId`/`sessionID`, `displayId`/`displayID`, `fps` (`30\|60\|90\|120`), `maxBitrateMbps`, `maxWidth`, `maxHeight`, `maxSize`, `audio`, `showCursor`, `allowInput`, `codec`, `preferredCodec`, `stunServer` (`{host, port}`) | Creates a new WebRTC session (or renegotiates if `sessionId` is provided) and returns `{sessionId, sessionID, type: "answer", sdp, displayID, diagnostics}`. |
-| `session_diag` | `sessionId` / `sessionID` | Returns live `SessionDiag` metrics (`framesEncoded`, `bweTargetBps`, `rttMs`, `lossRate`, `slabDrops`, `encoder`, `capture`, `colorConvert`, `totalEncodeTime`). |
+| `offer` | `sdp`, optional `sessionId`/`sessionID`, `displayId`/`displayID`, `fps` (`30\|60\|90\|120`), `maxBitrateMbps`, `maxWidth`, `maxHeight`, `maxSize`, `audio`, `showCursor`, `allowInput`, `codec`, `preferredCodec`, `stunServer` (`{host, port}`), `iceServers` (`[{urls, username, credential}]`) | Creates a new WebRTC session (or renegotiates if `sessionId` is provided) and returns `{sessionId, sessionID, type: "answer", sdp, displayID, diagnostics}`. |
+| `ice_candidate` | `sessionId`/`sessionID`, `candidate`, optional `sdpMid`, `sdpMLineIndex` | Adds a trickled remote ICE candidate (ignores empty and `.local` mDNS candidates). |
+| `session_diag` | `sessionId` / `sessionID` | Returns live `SessionDiag` metrics (`framesEncoded`, `timings`, `bweTargetBps`, `rttMs`, `lossRate`, `slabDrops`, `encoder`, `capture`, `colorConvert`, `totalEncodeTime`). |
 | `session_update` | `sessionId`/`sessionID`, optional `displayId`/`displayID`, `fps`, `updateBitrate`, `maxBitrateMbps`, `showCursor`, `allowInput`, `updateMaxSize`, `maxWidth`, `maxHeight`, `maxSize` | Live-updates stream FPS, bitrate ceiling, cursor/input flags, capture size cap, or active monitor. |
 | `session_close` | `sessionId` / `sessionID` | Tears down an active session and joins its video thread. |
 | `shutdown` | `{}` | Closes all active sessions and exits cleanly. |

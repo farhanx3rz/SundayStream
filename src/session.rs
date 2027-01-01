@@ -1134,7 +1134,6 @@ impl StreamSession {
             rtt_ms: f64::from_bits(self.state.rtt_ms_bits.load(Ordering::Relaxed)),
             loss_rate: f64::from_bits(self.state.loss_rate_bits.load(Ordering::Relaxed)),
             nack_count: self.state.nack_count.load(Ordering::Relaxed),
-            rtx_packets_sent: 0,
             slab_drops: self.state.slab_drops.load(Ordering::Relaxed),
             allow_input: self.state.allow_input.load(Ordering::Acquire),
             bwe_scale_tier: self.state.bwe_scale_tier.load(Ordering::Relaxed),
