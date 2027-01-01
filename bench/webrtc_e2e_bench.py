@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import ctypes
 import http.server
 import io
 import json
@@ -43,6 +44,102 @@ def find_edge() -> str:
     if found:
         return found
     raise FileNotFoundError("Microsoft Edge (msedge.exe) not found")
+
+
+class _FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+
+class _PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_uint32),
+        ("PageFaultCount", ctypes.c_uint32),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+        ("PrivateUsage", ctypes.c_size_t),
+    ]
+
+
+class ProcessResourceSampler:
+    """Samples Win32 process CPU time and Working Set / Private Bytes for a PID."""
+
+    def __init__(self, pid: int):
+        self.pid = pid
+        self.logical_cores = os.cpu_count() or 1
+        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        self._t0_cpu: float | None = None
+        self._t0_wall: float | None = None
+        self._ws_mb_samples: list[float] = []
+        self._priv_mb_samples: list[float] = []
+
+    def _read_once(self) -> tuple[float, float, float] | None:
+        handle = self._kernel32.OpenProcess(0x1000, False, int(self.pid))
+        if not handle:
+            return None
+        try:
+            ft_create, ft_exit, ft_kern, ft_user = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
+            if not self._kernel32.GetProcessTimes(
+                handle,
+                ctypes.byref(ft_create),
+                ctypes.byref(ft_exit),
+                ctypes.byref(ft_kern),
+                ctypes.byref(ft_user),
+            ):
+                return None
+            kern_s = ((ft_kern.dwHighDateTime << 32) | ft_kern.dwLowDateTime) * 1e-7
+            user_s = ((ft_user.dwHighDateTime << 32) | ft_user.dwLowDateTime) * 1e-7
+
+            pmc = _PROCESS_MEMORY_COUNTERS_EX()
+            pmc.cb = ctypes.sizeof(pmc)
+            if not self._psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+                return None
+            ws_mb = pmc.WorkingSetSize / (1024.0 * 1024.0)
+            priv_mb = pmc.PrivateUsage / (1024.0 * 1024.0)
+            return kern_s + user_s, ws_mb, priv_mb
+        finally:
+            self._kernel32.CloseHandle(handle)
+
+    def start(self) -> None:
+        sample = self._read_once()
+        if sample is not None:
+            cpu_s, ws_mb, priv_mb = sample
+            self._t0_cpu = cpu_s
+            self._t0_wall = time.perf_counter()
+            self._ws_mb_samples.append(ws_mb)
+            self._priv_mb_samples.append(priv_mb)
+
+    def sample(self) -> None:
+        sample = self._read_once()
+        if sample is not None:
+            _, ws_mb, priv_mb = sample
+            self._ws_mb_samples.append(ws_mb)
+            self._priv_mb_samples.append(priv_mb)
+
+    def finish(self) -> dict[str, Any] | None:
+        sample = self._read_once()
+        if sample is None or self._t0_cpu is None or self._t0_wall is None:
+            return None
+        cpu_s, ws_mb, priv_mb = sample
+        self._ws_mb_samples.append(ws_mb)
+        self._priv_mb_samples.append(priv_mb)
+        wall_s = max(time.perf_counter() - self._t0_wall, 1e-6)
+        cpu_delta = max(0.0, cpu_s - self._t0_cpu)
+        return {
+            "logicalCores": self.logical_cores,
+            "hostCpuPercentOfOneCore": round((cpu_delta / wall_s) * 100.0, 1),
+            "hostCpuPercentOfSystem": round((cpu_delta / (wall_s * self.logical_cores)) * 100.0, 1),
+            "hostWorkingSetAvgMb": round(sum(self._ws_mb_samples) / len(self._ws_mb_samples), 1),
+            "hostWorkingSetPeakMb": round(max(self._ws_mb_samples), 1),
+            "hostPrivateBytesAvgMb": round(sum(self._priv_mb_samples) / len(self._priv_mb_samples), 1),
+            "hostPrivateBytesPeakMb": round(max(self._priv_mb_samples), 1),
+        }
 
 
 RECEIVER_HTML = """<!doctype html>
@@ -498,6 +595,8 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
                 # Sustained measurement window
                 start_bench = time.perf_counter()
+                res_sampler = ProcessResourceSampler(host.proc.pid)
+                res_sampler.start()
                 s0 = await page.evaluate("window.__benchStats()")
                 prev_bytes = (s0.get("rtp") or {}).get("bytesReceived", 0)
                 prev_t = start_bench
@@ -532,6 +631,7 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
                     if elapsed >= next_diag_t:
                         next_diag_t += 0.5
+                        res_sampler.sample()
                         cur = await page.evaluate("window.__benchStats()")
                         latest_diag = host.request("session_diag", {"sessionId": sid})
                         rtp = cur.get("rtp") or {}
@@ -565,6 +665,7 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     await asyncio.sleep(0.025)
 
                 end_bench = time.perf_counter()
+                host_resources = res_sampler.finish()
                 s1 = await page.evaluate("window.__benchStats()")
                 final_diag = host.request("session_diag", {"sessionId": sid})
                 host.request("session_close", {"sessionId": sid})
@@ -614,6 +715,7 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "capture": final_diag.get("capture"),
             "colorConvert": final_diag.get("colorConvert"),
             "codec": rtp1.get("codec") or args.codec,
+            "hostResources": host_resources,
             "gifPath": args.record_gif if gif_frames else None,
             "gifFrames": len(gif_frames),
         }

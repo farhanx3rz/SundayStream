@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ctypes
 import http.server
 import io
 import json
@@ -55,6 +56,102 @@ def get_git_commit(repo_root: Path) -> str:
         return out.strip()
     except Exception:
         return "unknown"
+
+
+class _FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+
+class _PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_uint32),
+        ("PageFaultCount", ctypes.c_uint32),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+        ("PrivateUsage", ctypes.c_size_t),
+    ]
+
+
+class ProcessResourceSampler:
+    """Samples Win32 process CPU time and Working Set / Private Bytes for a PID."""
+
+    def __init__(self, pid: int):
+        self.pid = pid
+        self.logical_cores = os.cpu_count() or 1
+        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        self._t0_cpu: float | None = None
+        self._t0_wall: float | None = None
+        self._ws_mb_samples: list[float] = []
+        self._priv_mb_samples: list[float] = []
+
+    def _read_once(self) -> tuple[float, float, float] | None:
+        handle = self._kernel32.OpenProcess(0x1000, False, int(self.pid))
+        if not handle:
+            return None
+        try:
+            ft_create, ft_exit, ft_kern, ft_user = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
+            if not self._kernel32.GetProcessTimes(
+                handle,
+                ctypes.byref(ft_create),
+                ctypes.byref(ft_exit),
+                ctypes.byref(ft_kern),
+                ctypes.byref(ft_user),
+            ):
+                return None
+            kern_s = ((ft_kern.dwHighDateTime << 32) | ft_kern.dwLowDateTime) * 1e-7
+            user_s = ((ft_user.dwHighDateTime << 32) | ft_user.dwLowDateTime) * 1e-7
+
+            pmc = _PROCESS_MEMORY_COUNTERS_EX()
+            pmc.cb = ctypes.sizeof(pmc)
+            if not self._psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+                return None
+            ws_mb = pmc.WorkingSetSize / (1024.0 * 1024.0)
+            priv_mb = pmc.PrivateUsage / (1024.0 * 1024.0)
+            return kern_s + user_s, ws_mb, priv_mb
+        finally:
+            self._kernel32.CloseHandle(handle)
+
+    def start(self) -> None:
+        sample = self._read_once()
+        if sample is not None:
+            cpu_s, ws_mb, priv_mb = sample
+            self._t0_cpu = cpu_s
+            self._t0_wall = time.perf_counter()
+            self._ws_mb_samples.append(ws_mb)
+            self._priv_mb_samples.append(priv_mb)
+
+    def sample(self) -> None:
+        sample = self._read_once()
+        if sample is not None:
+            _, ws_mb, priv_mb = sample
+            self._ws_mb_samples.append(ws_mb)
+            self._priv_mb_samples.append(priv_mb)
+
+    def finish(self) -> dict[str, Any] | None:
+        sample = self._read_once()
+        if sample is None or self._t0_cpu is None or self._t0_wall is None:
+            return None
+        cpu_s, ws_mb, priv_mb = sample
+        self._ws_mb_samples.append(ws_mb)
+        self._priv_mb_samples.append(priv_mb)
+        wall_s = max(time.perf_counter() - self._t0_wall, 1e-6)
+        cpu_delta = max(0.0, cpu_s - self._t0_cpu)
+        return {
+            "logicalCores": self.logical_cores,
+            "hostCpuPercentOfOneCore": round((cpu_delta / wall_s) * 100.0, 1),
+            "hostCpuPercentOfSystem": round((cpu_delta / (wall_s * self.logical_cores)) * 100.0, 1),
+            "hostWorkingSetAvgMb": round(sum(self._ws_mb_samples) / len(self._ws_mb_samples), 1),
+            "hostWorkingSetPeakMb": round(max(self._ws_mb_samples), 1),
+            "hostPrivateBytesAvgMb": round(sum(self._priv_mb_samples) / len(self._priv_mb_samples), 1),
+            "hostPrivateBytesPeakMb": round(max(self._priv_mb_samples), 1),
+        }
 
 
 def load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -383,16 +480,16 @@ CLIENT_HTML = """<!doctype html>
     <video id="screen" autoplay muted playsinline></video>
     <div id="launcher">
       <div class="card">
-        <div class="cardTitle">SundayStream Remote Desktop</div>
-        <div class="cardSub">Windows Host &rarr; WebRTC H.264 Stream</div>
-        <button id="liveViewBtn">Live View</button>
+        <div class="cardTitle">SundayStream Standalone Demo Client</div>
+        <div class="cardSub">bench/record_demos.py &bull; Same-Machine Loopback</div>
+        <button id="liveViewBtn">Start WebRTC Stream</button>
         <div id="statusText">Ready &bull; Elapsed: 0.00s</div>
       </div>
     </div>
   </div>
   <div id="hud">
     <span class="dot" id="hudDot"></span>
-    <span id="hudText">Idle &bull; Click Live View to connect</span>
+    <span id="hudText">Idle &bull; Standalone benchmark client (same-machine loopback)</span>
   </div>
   <script>
     const video = document.getElementById('screen');
@@ -946,7 +1043,8 @@ async def record_remote_control_gif(repo_root: Path, binary: Path, edge_exe: str
             "commit": get_git_commit(repo_root),
             "gpu": disp.get("gpu"),
             "windowsVersion": f"{platform.platform()} ({platform.version()})",
-            "networkType": "loopback",
+            "networkType": "same_machine_loopback",
+            "clientHarness": "bench/record_demos.py (standalone Edge harness, not Sunday app UI)",
             "gifPath": "assets/demo.gif",
             "gifDimensions": [860, 314],
             "gifFrames": len(frames),
@@ -1067,6 +1165,8 @@ async def record_live_demo_gif(repo_root: Path, binary: Path, edge_exe: str) -> 
                 # Continue the SAME session for a full 10.0s sustained benchmark window
                 s0 = await page.evaluate("() => window.__readStats()")
                 t_bench0 = time.perf_counter()
+                res_sampler = ProcessResourceSampler(host.proc.pid)
+                res_sampler.start()
                 prev_b = (s0.get("rtp") or {}).get("bytesReceived", 0)
                 jitter_vals: list[float] = []
                 rtt_vals: list[float] = []
@@ -1074,6 +1174,7 @@ async def record_live_demo_gif(repo_root: Path, binary: Path, edge_exe: str) -> 
 
                 while (time.perf_counter() - t_bench0) < 10.0:
                     await asyncio.sleep(0.5)
+                    res_sampler.sample()
                     cur = await page.evaluate("() => window.__readStats()")
                     rtp = cur.get("rtp") or {}
                     pair = cur.get("pairInfo") or {}
@@ -1085,6 +1186,7 @@ async def record_live_demo_gif(repo_root: Path, binary: Path, edge_exe: str) -> 
                         cand_type = f"{pair.get('localType','')}/{pair.get('remoteType','')}"
 
                 dur_s = time.perf_counter() - t_bench0
+                host_resources = res_sampler.finish()
                 s1 = await page.evaluate("() => window.__readStats()")
                 final_diag = host.request("session_diag", {"sessionId": sid})
                 host.request("session_close", {"sessionId": sid})
@@ -1105,7 +1207,8 @@ async def record_live_demo_gif(repo_root: Path, binary: Path, edge_exe: str) -> 
             "commit": get_git_commit(repo_root),
             "gpu": disp.get("gpu"),
             "windowsVersion": f"{platform.platform()} ({platform.version()})",
-            "networkType": "loopback",
+            "networkType": "same_machine_loopback",
+            "clientHarness": "bench/record_demos.py (standalone Edge harness, not Sunday app UI)",
             "gifPath": "assets/live-demo.gif",
             "gifDimensions": [860, 484],
             "gifFrames": len(frames),
@@ -1129,6 +1232,7 @@ async def record_live_demo_gif(repo_root: Path, binary: Path, edge_exe: str) -> 
                 "capture": final_diag.get("capture"),
                 "colorConvert": final_diag.get("colorConvert"),
                 "codec": rtp1.get("codec") or "video/H264",
+                "hostResources": host_resources,
             },
             "gifSamples": gif_samples,
         }

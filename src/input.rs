@@ -123,11 +123,48 @@ impl InputInjector {
         }
     }
 
-    pub fn handle_binary(&mut self, data: &[u8]) -> bool {
+    fn is_held_release(&self, data: &[u8]) -> bool {
+        match data[0] {
+            0x03 if data.len() >= 11 => {
+                let btn = data[2];
+                btn < 5 && (self.held_buttons & (1 << btn)) != 0
+            }
+            0x06 if data.len() >= 4 => {
+                let code_len = data[3] as usize;
+                if data.len() < 4 + code_len {
+                    return false;
+                }
+                if let Ok(code) = std::str::from_utf8(&data[4..4 + code_len]) {
+                    if let Some(sc) = lookup_scancode(code) {
+                        return self.held_scans.contains(&sc);
+                    }
+                }
+                false
+            }
+            0x09 if data.len() >= 20 => {
+                let flags = data[1];
+                if (flags & 0x03) != 3 {
+                    return false;
+                }
+                let btn = if (flags & 0x04) != 0 { 2 } else { 0 };
+                self.pen_down || (self.held_buttons & (1 << btn)) != 0
+            }
+            _ => false,
+        }
+    }
+
+    fn allow_packet_at(&mut self, data: &[u8], now: Instant) -> bool {
         if data.is_empty() || data.len() > MAX_INPUT_PACKET_BYTES {
             return false;
         }
-        if !self.rate_limiter.allow_at(Instant::now()) {
+        if self.is_held_release(data) {
+            return true;
+        }
+        self.rate_limiter.allow_at(now)
+    }
+
+    pub fn handle_binary(&mut self, data: &[u8]) -> bool {
+        if !self.allow_packet_at(data, Instant::now()) {
             return false;
         }
         match data[0] {
@@ -669,5 +706,55 @@ mod tests {
         assert!(!inj.handle_binary(&[0x07, 10, 0, b'a'])); // short unicode
         assert!(!inj.handle_binary(&[0x09, 1, 0])); // short pen
         assert!(!inj.handle_binary(&[0xFF, 0, 0, 0])); // unknown opcode
+    }
+
+    #[test]
+    fn held_release_events_bypass_rate_limiter_when_exhausted() {
+        let bounds = RectBounds {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let mut inj = InputInjector::new(bounds);
+        inj.rate_limiter.tokens = 0.0;
+        let now = inj.rate_limiter.last;
+
+        inj.held_buttons = 1 << 0;
+        inj.held_scans.insert(lookup_scancode("KeyA").unwrap());
+        inj.pen_down = true;
+
+        // Non-release move packet must be throttled when bucket is empty.
+        let move_pkt = [0x01u8; 10];
+        assert!(!inj.allow_packet_at(&move_pkt, now));
+
+        // Mouse-up for held button 0 bypasses; unheld button 2 does not.
+        let mut mouse_up_held = [0x03u8; 11];
+        mouse_up_held[2] = 0;
+        assert!(inj.allow_packet_at(&mouse_up_held, now));
+        let mut mouse_up_unheld = [0x03u8; 11];
+        mouse_up_unheld[2] = 2;
+        assert!(!inj.allow_packet_at(&mouse_up_unheld, now));
+
+        // Key-up for held KeyA bypasses; unheld KeyB does not.
+        let key_up_held = [0x06u8, 0, 0, 4, b'K', b'e', b'y', b'A'];
+        assert!(inj.allow_packet_at(&key_up_held, now));
+        let key_up_unheld = [0x06u8, 0, 0, 4, b'K', b'e', b'y', b'B'];
+        assert!(!inj.allow_packet_at(&key_up_unheld, now));
+
+        // Pen-up (phase 3) bypasses while pen_down is true; pen-move (phase 2) does not.
+        let mut pen_up = [0u8; 20];
+        pen_up[0] = 0x09;
+        pen_up[1] = 3;
+        assert!(inj.allow_packet_at(&pen_up, now));
+        let mut pen_move = [0u8; 20];
+        pen_move[0] = 0x09;
+        pen_move[1] = 2;
+        assert!(!inj.allow_packet_at(&pen_move, now));
+
+        // Once pen_down and held_buttons are cleared, pen-up is no longer a held release.
+        inj.pen_down = false;
+        inj.held_buttons = 0;
+        assert!(!inj.allow_packet_at(&pen_up, now));
     }
 }

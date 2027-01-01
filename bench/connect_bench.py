@@ -12,6 +12,7 @@ import asyncio
 import http.server
 import json
 import os
+import platform
 import secrets
 import shutil
 import socketserver
@@ -28,6 +29,18 @@ EDGE_CANDIDATES = [
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
 ]
+
+
+def get_git_commit(repo_root: Path) -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(repo_root), "rev-parse", "--short", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        return out.strip()
+    except Exception:
+        return "unknown"
 
 
 def find_edge() -> str:
@@ -455,8 +468,10 @@ async def run_bench(args: argparse.Namespace) -> dict[str, Any]:
     edge_exe = find_edge()
     t_host_start = time.perf_counter()
     host = NdjsonHostClient(binary)
-    host.request("status", {})
+    status = host.request("status", {})
     host_cold_start_ms = round((time.perf_counter() - t_host_start) * 1000.0, 1)
+    displays = status.get("displays") or []
+    gpu_name = displays[0].get("gpu") if displays else None
 
     srv, port = start_http_proxy(host)
 
@@ -569,7 +584,15 @@ async def run_bench(args: argparse.Namespace) -> dict[str, Any]:
             }
 
     return {
-        "mode": "stun" if args.stun else "lan",
+        "commit": get_git_commit(repo_root),
+        "gpu": gpu_name,
+        "windowsVersion": f"{platform.platform()} ({platform.version()})",
+        "networkType": "same_machine_loopback_with_stun_gathering" if args.stun else "same_machine_loopback",
+        "caveat": (
+            "Single Windows machine (same-machine loopback). Even with --stun, both peers run on the same host; "
+            "this measures STUN gathering overhead only and does not measure two-machine LAN, internet, NAT traversal, "
+            "or TURN relay performance."
+        ),
         "stun": args.stun or None,
         "legacyGather": args.legacy_gather,
         "trickleIce": not args.no_trickle,
@@ -578,6 +601,7 @@ async def run_bench(args: argparse.Namespace) -> dict[str, Any]:
         "browserLaunchMs": browser_launch_ms,
         "summaryMs": summary,
         "candidatePairs": [r["candidatePair"] for r in runs_out],
+        "runsDetail": runs_out,
     }
 
 
@@ -593,8 +617,15 @@ def main() -> int:
     ap.add_argument("--codec", default="H264")
     ap.add_argument("--legacy-gather", action="store_true")
     ap.add_argument("--no-trickle", action="store_true")
+    ap.add_argument("--out", help="Optional path to write JSON benchmark results")
     args = ap.parse_args()
-    print(json.dumps(asyncio.run(run_bench(args)), indent=2))
+    result = asyncio.run(run_bench(args))
+    rendered = json.dumps(result, indent=2)
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
     return 0
 
 
