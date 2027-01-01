@@ -30,10 +30,17 @@ use windows::Win32::UI::HiDpi::{
 use crate::display::{collect_host_ips, computer_name, enumerate_displays};
 use crate::encoder::probe_hardware_hevc;
 use crate::protocol::{
-    parse_bitrate_bps, parse_fps, parse_max_size, NdjsonReply, NdjsonRequest, OfferPayload,
-    UpdatePayload,
+    parse_bitrate_bps, parse_fps, parse_max_size, IceCandidatePayload, NdjsonReply, NdjsonRequest,
+    OfferPayload, UpdatePayload,
 };
 use crate::session::StreamSession;
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 fn allow_high_timer_resolution() {
     unsafe {
@@ -88,6 +95,7 @@ fn main() {
 
         let sessions: Arc<Mutex<HashMap<String, Arc<StreamSession>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let process_ready_at_ms = now_epoch_ms();
 
         let stdin = io::stdin();
         for line_res in stdin.lock().lines() {
@@ -127,7 +135,15 @@ fn main() {
             }
 
             rt.block_on(async {
-                handle_command(req_id, cmd, req.payload, &sessions, &hevc_supported).await;
+                handle_command(
+                    req_id,
+                    cmd,
+                    req.payload,
+                    &sessions,
+                    &hevc_supported,
+                    process_ready_at_ms,
+                )
+                .await;
             });
         }
 
@@ -170,6 +186,7 @@ async fn handle_command(
     payload: Value,
     sessions: &Mutex<HashMap<String, Arc<StreamSession>>>,
     hevc_flag: &AtomicBool,
+    process_ready_at_ms: u64,
 ) {
     match cmd {
         "status" => {
@@ -188,6 +205,7 @@ async fn handle_command(
                     "platform": "windows",
                     "deviceType": "pc",
                     "version": "sunday-stream-rust-2",
+                    "processReadyAtMs": process_ready_at_ms,
                     "hevcSupported": hevc,
                     "screenRecording": !displays.is_empty(),
                     "accessibility": true,
@@ -337,6 +355,7 @@ async fn handle_command(
                 offer.allow_input.unwrap_or(true),
                 max_size,
                 offer.stun_server,
+                offer.ice_servers,
                 offer.codec,
                 offer.preferred_codec,
                 hevc,
@@ -443,6 +462,33 @@ async fn handle_command(
                     "diagnostics": diag,
                 }),
             ));
+        }
+        "ice_candidate" => {
+            let cand: IceCandidatePayload = match serde_json::from_value(payload) {
+                Ok(c) => c,
+                Err(e) => {
+                    write_reply(&NdjsonReply::err(
+                        req_id,
+                        400,
+                        format!("Invalid ice_candidate payload: {e}"),
+                    ));
+                    return;
+                }
+            };
+            let sid = cand.session_id.as_deref().unwrap_or("");
+            let sess = sessions.lock().await.get(sid).cloned();
+            let Some(sess) = sess.filter(|s| !s.expired()) else {
+                write_reply(&NdjsonReply::err(req_id, 404, "Session closed"));
+                return;
+            };
+            let cand_str = cand.candidate.unwrap_or_default();
+            match sess
+                .add_ice_candidate(cand_str, cand.sdp_mid, cand.sdp_mline_index)
+                .await
+            {
+                Ok(added) => write_reply(&NdjsonReply::ok(req_id, json!({ "added": added }))),
+                Err(e) => write_reply(&NdjsonReply::err(req_id, 400, e)),
+            }
         }
         "session_close" => {
             let sid = payload

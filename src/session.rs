@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -10,7 +10,8 @@ use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::data_channel::RTCDataChannel;
-use webrtc::ice_transport::ice_candidate::RTCIceCandidate;
+use webrtc::ice::mdns::MulticastDnsMode;
+use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
 use webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType;
 use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
 use webrtc::ice_transport::ice_server::RTCIceServer;
@@ -50,7 +51,7 @@ use crate::encoder::{MfGpuAsyncEncoder, OpenH264Backend, VideoCodec};
 use crate::focus::TextFocusProbe;
 use crate::gpu_convert::GpuNv12Converter;
 use crate::input::InputInjector;
-use crate::protocol::{DisplayInfo, SessionDiag, StunServer};
+use crate::protocol::{DisplayInfo, IceServerConfig, SessionDiag, SessionTimings, StunServer};
 use crate::rtp_packetizer::{adaptive_playout_delay, is_keyframe, packetize_annex_b};
 
 const PLAYOUT_DELAY_URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
@@ -229,11 +230,82 @@ struct SharedState {
     rtt_ms_bits: Arc<AtomicU64>,
     loss_rate_bits: Arc<AtomicU64>,
     connected_at_ms: Arc<AtomicU64>,
+    offer_received_ms: Arc<AtomicU64>,
+    answer_created_ms: Arc<AtomicU64>,
+    ice_connected_ms: Arc<AtomicU64>,
+    first_frame_encoded_ms: Arc<AtomicU64>,
+    first_rtp_sent_ms: Arc<AtomicU64>,
+    client_video_ready: Arc<AtomicBool>,
+    connected_signal: Arc<(Mutex<bool>, Condvar)>,
     conn_state: Arc<Mutex<String>>,
     ice_state: Arc<Mutex<String>>,
     input: Arc<Mutex<InputInjector>>,
     input_dc: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
     focus_probe: Arc<Mutex<Option<Arc<TextFocusProbe>>>>,
+}
+
+fn set_timestamp_once(slot: &AtomicU64) {
+    let _ = slot.compare_exchange(0, now_epoch_ms(), Ordering::AcqRel, Ordering::Acquire);
+}
+
+fn is_mdns_candidate(candidate: &str) -> bool {
+    candidate.to_ascii_lowercase().contains(".local")
+}
+
+fn build_rtc_ice_servers(
+    stun_server: Option<StunServer>,
+    ice_servers: Option<Vec<IceServerConfig>>,
+) -> (Vec<RTCIceServer>, bool, bool) {
+    let mut servers = Vec::new();
+    let mut has_stun = false;
+    let mut has_turn = false;
+
+    if let Some(list) = ice_servers {
+        for cfg in list {
+            let urls: Vec<String> = cfg
+                .urls
+                .into_iter()
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty())
+                .collect();
+            if urls.is_empty() {
+                continue;
+            }
+            for u in &urls {
+                let lower = u.to_ascii_lowercase();
+                if lower.starts_with("stun:") || lower.starts_with("stuns:") {
+                    has_stun = true;
+                } else if lower.starts_with("turn:") || lower.starts_with("turns:") {
+                    has_turn = true;
+                    has_stun = true;
+                }
+            }
+            servers.push(RTCIceServer {
+                urls,
+                username: cfg.username.unwrap_or_default(),
+                credential: cfg.credential.unwrap_or_default(),
+                ..Default::default()
+            });
+        }
+    }
+
+    if let Some(stun) = stun_server {
+        if !stun.host.is_empty() && stun.port > 0 {
+            let stun_url = format!("stun:{}:{}", stun.host, stun.port);
+            let already = servers
+                .iter()
+                .any(|s| s.urls.iter().any(|u| u.eq_ignore_ascii_case(&stun_url)));
+            if !already {
+                servers.push(RTCIceServer {
+                    urls: vec![stun_url],
+                    ..Default::default()
+                });
+            }
+            has_stun = true;
+        }
+    }
+
+    (servers, has_stun, has_turn)
 }
 
 pub struct StreamSession {
@@ -260,10 +332,12 @@ impl StreamSession {
         allow_input: bool,
         max_size: Option<(i32, i32)>,
         stun_server: Option<StunServer>,
+        ice_servers_cfg: Option<Vec<IceServerConfig>>,
         codec_pref: Option<String>,
         preferred_codec: Option<String>,
         hevc_supported: bool,
     ) -> Result<(Arc<Self>, String), String> {
+        let offer_rx_ms = now_epoch_ms();
         let offer_upper = offer_sdp.to_ascii_uppercase();
         let offer_has_hevc = offer_upper.contains("H265/90000") || offer_upper.contains("HEVC/90000");
         let req_codec = codec_pref.unwrap_or_default().to_ascii_uppercase();
@@ -381,6 +455,8 @@ impl StreamSession {
 
         let mut se = SettingEngine::default();
         se.set_include_loopback_candidate(true);
+        // Disable mDNS (.local) queries/gathering so browser .local candidates never stall ICE/DTLS.
+        se.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
 
         let api = APIBuilder::new()
             .with_media_engine(me)
@@ -388,18 +464,7 @@ impl StreamSession {
             .with_setting_engine(se)
             .build();
 
-        let has_stun = stun_server
-            .as_ref()
-            .is_some_and(|s| !s.host.is_empty() && s.port > 0);
-        let mut ice_servers = Vec::new();
-        if let Some(stun) = stun_server {
-            if !stun.host.is_empty() && stun.port > 0 {
-                ice_servers.push(RTCIceServer {
-                    urls: vec![format!("stun:{}:{}", stun.host, stun.port)],
-                    ..Default::default()
-                });
-            }
-        }
+        let (ice_servers, has_stun, has_turn) = build_rtc_ice_servers(stun_server, ice_servers_cfg);
 
         let config = RTCConfiguration {
             ice_servers,
@@ -440,6 +505,13 @@ impl StreamSession {
             rtt_ms_bits: Arc::new(AtomicU64::new(0)),
             loss_rate_bits: Arc::new(AtomicU64::new(0)),
             connected_at_ms: Arc::new(AtomicU64::new(0)),
+            offer_received_ms: Arc::new(AtomicU64::new(offer_rx_ms)),
+            answer_created_ms: Arc::new(AtomicU64::new(0)),
+            ice_connected_ms: Arc::new(AtomicU64::new(0)),
+            first_frame_encoded_ms: Arc::new(AtomicU64::new(0)),
+            first_rtp_sent_ms: Arc::new(AtomicU64::new(0)),
+            client_video_ready: Arc::new(AtomicBool::new(false)),
+            connected_signal: Arc::new((Mutex::new(false), Condvar::new())),
             conn_state: Arc::new(Mutex::new("new".to_string())),
             ice_state: Arc::new(Mutex::new("new".to_string())),
             input: Arc::new(Mutex::new(InputInjector::new(bounds))),
@@ -455,7 +527,9 @@ impl StreamSession {
                 let notify = Arc::clone(&notify);
                 Box::pin(async move {
                     if let Some(c) = cand {
-                        let is_target = if has_stun {
+                        let is_target = if has_turn {
+                            c.typ == RTCIceCandidateType::Relay
+                        } else if has_stun {
                             c.typ == RTCIceCandidateType::Srflx
                         } else {
                             c.typ == RTCIceCandidateType::Host
@@ -491,8 +565,18 @@ impl StreamSession {
                         st.connected_at_ms.store(now_epoch_ms(), Ordering::Release);
                     }
                     st.force_keyframe.store(true, Ordering::Release);
+                    let (lock, cv) = &*st.connected_signal;
+                    if let Ok(mut ready) = lock.lock() {
+                        *ready = true;
+                        cv.notify_all();
+                    }
                 } else if matches!(s, RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed) {
                     st.closed.store(true, Ordering::Release);
+                    let (lock, cv) = &*st.connected_signal;
+                    if let Ok(mut ready) = lock.lock() {
+                        *ready = true;
+                        cv.notify_all();
+                    }
                     if let Ok(mut inp) = st.input.lock() {
                         inp.release_all();
                     }
@@ -514,6 +598,12 @@ impl StreamSession {
                 };
                 if let Ok(mut g) = st.ice_state.lock() {
                     *g = name.to_string();
+                }
+                if matches!(
+                    s,
+                    RTCIceConnectionState::Connected | RTCIceConnectionState::Completed
+                ) {
+                    set_timestamp_once(&st.ice_connected_ms);
                 }
                 Box::pin(async {})
             }));
@@ -606,6 +696,9 @@ impl StreamSession {
                                             return;
                                         }
                                         let _ = dc_m.send(&Bytes::from_static(&[0x14, 0])).await;
+                                    }
+                                    "video-ready" => {
+                                        st_m.client_video_ready.store(true, Ordering::Release);
                                     }
                                     _ => {}
                                 }
@@ -723,21 +816,6 @@ impl StreamSession {
             .await
             .map_err(|e| format!("set_local_description: {e}"))?;
 
-        // Fast ICE gathering: complete 80ms after target candidate arrives, or at 600ms max
-        tokio::select! {
-            _ = gather_complete.recv() => {}
-            _ = ice_ready_notify.notified() => {
-                tokio::time::sleep(Duration::from_millis(80)).await;
-            }
-            _ = tokio::time::sleep(Duration::from_millis(600)) => {}
-        }
-
-        let local_sdp = pc
-            .local_description()
-            .await
-            .ok_or("Missing local description")?
-            .sdp;
-
         // 1-slot latest-frame RTP forwarder (zero multi-frame bufferbloat)
         let frame_slot = Arc::new(LatestFrameSlot::new());
         {
@@ -759,13 +837,15 @@ impl StreamSession {
                         if st.closed.load(Ordering::Acquire) {
                             break;
                         }
-                        let _ = vt.write_rtp_with_extensions(&pkt, &exts).await;
+                        if vt.write_rtp_with_extensions(&pkt, &exts).await.is_ok() {
+                            set_timestamp_once(&st.first_rtp_sent_ms);
+                        }
                     }
                 }
             });
         }
 
-        // Pre-warm and run capture + GPU convert + hardware encode thread immediately
+        // Pre-warm DXGI + D3D11 + Media Foundation concurrently with ICE gathering
         let st_vid = state.clone();
         let slot_vid = Arc::clone(&frame_slot);
         let rt_vid = tokio::runtime::Handle::current();
@@ -773,6 +853,30 @@ impl StreamSession {
             .name(format!("sunday-vid-{}", &id[..id.len().min(8)]))
             .spawn(move || run_video_loop(st_vid, slot_vid, selected_codec, rt_vid))
             .map_err(|e| format!("spawn video thread: {e}"))?;
+
+        let (settle_ms, max_gather_ms) = if has_turn {
+            (60u64, 1200u64)
+        } else if has_stun {
+            (50u64, 600u64)
+        } else {
+            (25u64, 250u64)
+        };
+
+        // Fast ICE gathering: complete shortly after target candidate arrives, or at cap
+        tokio::select! {
+            _ = gather_complete.recv() => {}
+            _ = ice_ready_notify.notified() => {
+                tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(max_gather_ms)) => {}
+        }
+
+        let local_sdp = pc
+            .local_description()
+            .await
+            .ok_or("Missing local description")?
+            .sdp;
+        set_timestamp_once(&state.answer_created_ms);
 
         let sess = Arc::new(Self {
             id,
@@ -836,6 +940,28 @@ impl StreamSession {
             *g = Some(lb);
         }
         Ok(())
+    }
+
+    pub async fn add_ice_candidate(
+        &self,
+        candidate: String,
+        sdp_mid: Option<String>,
+        sdp_mline_index: Option<u16>,
+    ) -> Result<bool, String> {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() || is_mdns_candidate(trimmed) {
+            return Ok(false);
+        }
+        self.pc
+            .add_ice_candidate(RTCIceCandidateInit {
+                candidate: trimmed.to_string(),
+                sdp_mid,
+                sdp_mline_index,
+                username_fragment: None,
+            })
+            .await
+            .map_err(|e| format!("add_ice_candidate: {e}"))?;
+        Ok(true)
     }
 
     pub async fn renegotiate_offer(&self, offer_sdp: String, audio: bool) -> Result<String, String> {
@@ -996,6 +1122,14 @@ impl StreamSession {
             frames_encoded,
             hdr: false,
             connected_at_ms: self.state.connected_at_ms.load(Ordering::Relaxed),
+            timings: SessionTimings {
+                offer_received_ms: self.state.offer_received_ms.load(Ordering::Relaxed),
+                answer_created_ms: self.state.answer_created_ms.load(Ordering::Relaxed),
+                ice_connected_ms: self.state.ice_connected_ms.load(Ordering::Relaxed),
+                dtls_connected_ms: self.state.connected_at_ms.load(Ordering::Relaxed),
+                first_frame_encoded_ms: self.state.first_frame_encoded_ms.load(Ordering::Relaxed),
+                first_rtp_sent_ms: self.state.first_rtp_sent_ms.load(Ordering::Relaxed),
+            },
             bwe_target_bps: self.state.target_bps.load(Ordering::Relaxed),
             rtt_ms: f64::from_bits(self.state.rtt_ms_bits.load(Ordering::Relaxed)),
             loss_rate: f64::from_bits(self.state.loss_rate_bits.load(Ordering::Relaxed)),
@@ -1243,6 +1377,42 @@ fn run_video_loop(
         }
     }
 
+    // Pre-seed one initial desktop frame during ICE/DTLS so static desktops render immediately.
+    if !state.closed.load(Ordering::Acquire) {
+        let show_cursor = state.show_cursor.load(Ordering::Acquire);
+        match capturer.capture_frame(16, show_cursor, &mut raw_bgra) {
+            Ok(CaptureOutcome::GpuFrame { texture, width, height }) => {
+                raw_w = width;
+                raw_h = height;
+                last_gpu_tex = Some(texture);
+            }
+            Ok(CaptureOutcome::CpuFrame { width, height }) => {
+                raw_w = width;
+                raw_h = height;
+                last_gpu_tex = None;
+            }
+            _ => {
+                if last_gpu_tex.is_none() && raw_bgra.is_empty() {
+                    if let Ok((w, h)) = capturer.capture_gdi_seed(show_cursor, &mut raw_bgra) {
+                        raw_w = w;
+                        raw_h = h;
+                    }
+                }
+            }
+        }
+    }
+
+    // Wait on Condvar for DTLS connection (< 1ms wake latency).
+    {
+        let (lock, cv) = &*state.connected_signal;
+        if let Ok(mut ready) = lock.lock() {
+            while !*ready && !state.closed.load(Ordering::Acquire) && state.connected_at_ms.load(Ordering::Acquire) == 0 {
+                let (g, _) = cv.wait_timeout(ready, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner());
+                ready = g;
+            }
+        }
+    }
+
     while !state.closed.load(Ordering::Acquire) {
         if state.connected_at_ms.load(Ordering::Relaxed) == 0 {
             std::thread::sleep(Duration::from_millis(5));
@@ -1445,6 +1615,7 @@ fn run_video_loop(
             }
 
             if let Some(pkt) = encoded_pkt {
+                set_timestamp_once(&state.first_frame_encoded_ms);
                 last_sent = Instant::now();
                 if !changed && settle_remaining > 0 {
                     settle_remaining -= 1;
@@ -1623,5 +1794,41 @@ mod tests {
         assert_eq!(compute_initial_bitrate_bps(3_000_000), (3_000_000, 3_000_000));
         assert_eq!(compute_initial_bitrate_bps(50_000_000), (50_000_000, 25_000_000));
         assert_eq!(compute_initial_bitrate_bps(100_000), (300_000, 300_000));
+    }
+
+    #[test]
+    fn is_mdns_candidate_filters_dot_local() {
+        assert!(is_mdns_candidate("candidate:1 1 udp 2113937151 abc-123.local 50000 typ host"));
+        assert!(is_mdns_candidate("candidate:1 1 udp 2113937151 ABC.LOCAL 50000 typ host"));
+        assert!(!is_mdns_candidate("candidate:1 1 udp 2130706431 192.168.1.3 50000 typ host"));
+        assert!(!is_mdns_candidate("candidate:2 1 udp 1694498815 203.0.113.5 55555 typ srflx"));
+    }
+
+    #[test]
+    fn build_rtc_ice_servers_handles_stun_turn_and_dedup() {
+        let (empty, s0, t0) = build_rtc_ice_servers(None, None);
+        assert!(empty.is_empty() && !s0 && !t0);
+
+        let legacy = Some(StunServer {
+            host: "stun.example.com".into(),
+            port: 3478,
+        });
+        let cfgs = Some(vec![
+            IceServerConfig {
+                urls: vec!["stun:stun.example.com:3478".into()],
+                username: None,
+                credential: None,
+            },
+            IceServerConfig {
+                urls: vec!["turn:turn.example.com:3478?transport=udp".into()],
+                username: Some("u".into()),
+                credential: Some("p".into()),
+            },
+        ]);
+        let (built, has_stun, has_turn) = build_rtc_ice_servers(legacy, cfgs);
+        assert_eq!(built.len(), 2); // deduplicated legacy stun_server
+        assert!(has_stun && has_turn);
+        assert_eq!(built[1].username, "u");
+        assert_eq!(built[1].credential, "p");
     }
 }

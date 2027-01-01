@@ -85,6 +85,17 @@ pub struct DisplayInfo {
     pub hmonitor: isize,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTimings {
+    pub offer_received_ms: u64,
+    pub answer_created_ms: u64,
+    pub ice_connected_ms: u64,
+    pub dtls_connected_ms: u64,
+    pub first_frame_encoded_ms: u64,
+    pub first_rtp_sent_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDiag {
@@ -100,6 +111,7 @@ pub struct SessionDiag {
     pub frames_encoded: u64,
     pub hdr: bool,
     pub connected_at_ms: u64,
+    pub timings: SessionTimings,
     pub bwe_target_bps: u32,
     pub rtt_ms: f64,
     pub loss_rate: f64,
@@ -133,6 +145,43 @@ pub struct StunServer {
     pub port: u16,
 }
 
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrVec {
+        One(String),
+        Many(Vec<String>),
+    }
+    match StringOrVec::deserialize(deserializer)? {
+        StringOrVec::One(s) => Ok(if s.is_empty() { Vec::new() } else { vec![s] }),
+        StringOrVec::Many(v) => Ok(v),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IceServerConfig {
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    pub urls: Vec<String>,
+    pub username: Option<String>,
+    pub credential: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IceCandidatePayload {
+    #[serde(alias = "sessionID")]
+    pub session_id: Option<String>,
+    pub candidate: Option<String>,
+    #[serde(alias = "sdpMid")]
+    pub sdp_mid: Option<String>,
+    #[serde(alias = "sdpMLineIndex")]
+    pub sdp_mline_index: Option<u16>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MaxSizeObj {
@@ -161,6 +210,8 @@ pub struct OfferPayload {
     pub max_height: Option<i64>,
     pub max_size: Option<MaxSizeObj>,
     pub stun_server: Option<StunServer>,
+    #[serde(default)]
+    pub ice_servers: Option<Vec<IceServerConfig>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -291,5 +342,38 @@ mod tests {
         assert_eq!(upd.session_id.as_deref(), Some("sess-2"));
         assert_eq!(upd.display_id.as_deref(), Some("display-1"));
         assert_eq!(upd.update_bitrate, Some(true));
+    }
+
+    #[test]
+    fn ice_servers_and_candidate_deserialization() {
+        let offer: OfferPayload = serde_json::from_value(json!({
+            "sdp": "v=0",
+            "iceServers": [
+                { "urls": "stun:stun.example.com:3478" },
+                {
+                    "urls": ["turn:turn.example.com:3478?transport=udp", "turns:turn.example.com:443?transport=tcp"],
+                    "username": "u1",
+                    "credential": "c1"
+                }
+            ]
+        }))
+        .unwrap();
+        let servers = offer.ice_servers.unwrap();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0].urls, vec!["stun:stun.example.com:3478"]);
+        assert_eq!(servers[1].urls.len(), 2);
+        assert_eq!(servers[1].username.as_deref(), Some("u1"));
+        assert_eq!(servers[1].credential.as_deref(), Some("c1"));
+
+        let cand: IceCandidatePayload = serde_json::from_value(json!({
+            "sessionID": "s-99",
+            "candidate": "candidate:1 1 udp 2130706431 192.168.1.5 50000 typ host",
+            "sdpMid": "0",
+            "sdpMLineIndex": 0
+        }))
+        .unwrap();
+        assert_eq!(cand.session_id.as_deref(), Some("s-99"));
+        assert_eq!(cand.sdp_mid.as_deref(), Some("0"));
+        assert_eq!(cand.sdp_mline_index, Some(0));
     }
 }
