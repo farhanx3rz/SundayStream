@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub const MAX_NDJSON_LINE_BYTES: usize = 256 * 1024;
+pub const MAX_SDP_BYTES: usize = 128 * 1024;
+
 #[derive(Debug, Deserialize)]
 pub struct NdjsonRequest {
     #[serde(default)]
@@ -9,6 +12,21 @@ pub struct NdjsonRequest {
     pub cmd: String,
     #[serde(default)]
     pub payload: Value,
+    #[serde(default, alias = "authToken")]
+    pub auth_token: Option<String>,
+}
+
+pub fn validate_offer_sdp(sdp: &str) -> Result<(), String> {
+    if sdp.is_empty() {
+        return Err("Missing sdp".to_string());
+    }
+    if sdp.len() > MAX_SDP_BYTES {
+        return Err("SDP offer exceeds maximum size".to_string());
+    }
+    if !sdp.contains("v=0") || !sdp.contains("m=video") {
+        return Err("Invalid SDP offer".to_string());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -374,5 +392,23 @@ mod tests {
         assert_eq!(cand.session_id.as_deref(), Some("s-99"));
         assert_eq!(cand.sdp_mid.as_deref(), Some("0"));
         assert_eq!(cand.sdp_mline_index, Some(0));
+    }
+
+    #[test]
+    fn ndjson_request_auth_token_and_sdp_validation() {
+        let req: NdjsonRequest = serde_json::from_value(json!({
+            "id": 1,
+            "cmd": "status",
+            "authToken": "tok-1234567890abcdef",
+            "payload": {}
+        }))
+        .unwrap();
+        assert_eq!(req.auth_token.as_deref(), Some("tok-1234567890abcdef"));
+
+        assert!(validate_offer_sdp("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 98\r\n").is_ok());
+        assert!(validate_offer_sdp("").is_err());
+        assert!(validate_offer_sdp("v=0\r\nm=audio 9\r\n").is_err());
+        let oversized = format!("v=0\r\nm=video 9\r\n{}", "a".repeat(MAX_SDP_BYTES));
+        assert!(validate_offer_sdp(&oversized).is_err());
     }
 }

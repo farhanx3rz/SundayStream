@@ -122,7 +122,9 @@ python bench/record_demos.py
 
 ## Security & Known Limitations
 
-- **No built-in authentication yet:** Standalone `sunday_stream_host.exe` currently reports `authRequired: false` in `status` and defaults `allowInput: true` on `offer`. It is designed to run behind an authenticated control plane (such as Sunday's backend + worker WebSocket) and must not have its stdin/stdout IPC exposed directly to untrusted callers. Host-level authentication/pairing is scheduled for **Stage P5**.
+- **Fail-closed IPC authentication (`auth.rs`, `main.rs`):** Set `SUNDAY_STREAM_AUTH_TOKEN` (minimum 16 characters) in the host environment and pass `"authToken"` on every NDJSON request. Without `SUNDAY_STREAM_AUTH_TOKEN` (unless `SUNDAY_STREAM_ALLOW_UNAUTHENTICATED=1` is explicitly set for local dev), `status` reports `authRequired: true` with redacted `displays`, `hostIps`, and `sessions`, and all privileged commands (`offer`, `ice_candidate`, `session_diag`, `session_update`, `session_close`, `control_state`, `shutdown`) fail closed with `401`. Verification uses constant-time comparison with a 5-failure / 30-second lockout (`429`).
+- **Least-privilege remote input (`main.rs`, `input.rs`):** `offer` defaults `allowInput` to `false` (view-only unless explicitly enabled), binary input packets are capped at 1024 bytes (`256` bytes for Unicode text) and rate-limited (`1000/s` steady, `200` burst), and held keys, mouse buttons, and `PT_PEN` contacts are released on disconnect or revocation.
+- **Bounded signaling (`main.rs`, `protocol.rs`):** NDJSON lines are capped at `256 KiB` (`413`) and SDP offers are validated and capped at `128 KiB`.
 - **TURN support status:** The host accepts configurable STUN and TURN `iceServers` (`urls`, `username`, `credential`), verified by unit tests, but no TURN server is bundled and live TURN relay traversal has not yet been benchmarked against a deployed TURN server.
 - **No native multi-touch (`PT_TOUCH`) handler:** `src/input.rs` implements mouse, keyboard, and `PT_PEN` stylus injection; native multi-touch injection is not yet implemented.
 
@@ -160,11 +162,11 @@ SundayStream/
 
 ## NDJSON Control Protocol
 
-`sunday_stream_host.exe` reads newline-delimited JSON requests (`{"id": <any>, "cmd": "<name>", "payload": {...}}`) on `stdin` and writes JSON replies (`{"id": <any>, "ok": true|false, "status": <u16>, "data": {...}}`) on `stdout`.
+`sunday_stream_host.exe` reads newline-delimited JSON requests (`{"id": <any>, "cmd": "<name>", "authToken": "<token>", "payload": {...}}`) on `stdin` (256 KiB max line) and writes JSON replies (`{"id": <any>, "ok": true|false, "status": <u16>, "data": {...}}`) on `stdout`.
 
 | Command | Payload Fields | Purpose |
 | :--- | :--- | :--- |
-| `status` | `{}` | Returns host version, `processReadyAtMs`, monitors (`displays`), `hostIps`, `hevcSupported`, `codecs`, `authRequired`, and active `sessions`. |
+| `status` | `{}` | Returns host version, `processReadyAtMs`, `authRequired`, and (when authenticated) monitors (`displays`), `hostIps`, `hevcSupported`, `codecs`, and active `sessions`. |
 | `control_state` | `method` (`"GET"` \| `"POST"`) | Queries active session state (`"GET"`), or closes all active sessions (`"POST"`). |
 | `offer` | `sdp`, optional `sessionId`/`sessionID`, `displayId`/`displayID`, `fps` (`30\|60\|90\|120`), `maxBitrateMbps`, `maxWidth`, `maxHeight`, `maxSize`, `audio`, `showCursor`, `allowInput`, `codec`, `preferredCodec`, `stunServer` (`{host, port}`), `iceServers` (`[{urls, username, credential}]`) | Creates a new WebRTC session (or renegotiates if `sessionId` is provided) and returns `{sessionId, sessionID, type: "answer", sdp, displayID, diagnostics}`. |
 | `ice_candidate` | `sessionId`/`sessionID`, `candidate`, optional `sdpMid`, `sdpMLineIndex` | Adds a trickled remote ICE candidate (ignores empty and `.local` mDNS candidates). |

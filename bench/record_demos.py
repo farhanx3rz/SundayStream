@@ -17,6 +17,7 @@ import io
 import json
 import os
 import platform
+import secrets
 import shutil
 import socketserver
 import subprocess
@@ -590,6 +591,9 @@ CLIENT_HTML = """<!doctype html>
 
 class NdjsonHostClient:
     def __init__(self, binary: Path):
+        self._auth_token = secrets.token_urlsafe(32)
+        env = dict(os.environ)
+        env["SUNDAY_STREAM_AUTH_TOKEN"] = self._auth_token
         self.proc = subprocess.Popen(
             [str(binary)],
             stdin=subprocess.PIPE,
@@ -598,6 +602,7 @@ class NdjsonHostClient:
             text=True,
             encoding="utf-8",
             bufsize=1,
+            env=env,
         )
         self._lock = threading.Lock()
         self._next_id = 1
@@ -616,7 +621,7 @@ class NdjsonHostClient:
         with self._lock:
             req_id = self._next_id
             self._next_id += 1
-            msg = json.dumps({"id": req_id, "cmd": cmd, "payload": payload}) + "\n"
+            msg = json.dumps({"id": req_id, "cmd": cmd, "authToken": self._auth_token, "payload": payload}) + "\n"
             assert self.proc.stdin is not None and self.proc.stdout is not None
             self.proc.stdin.write(msg)
             self.proc.stdin.flush()

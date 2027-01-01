@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::time::Instant;
 
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -24,6 +25,39 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::protocol::RectBounds;
 
+const MAX_INPUT_PACKET_BYTES: usize = 1024;
+const MAX_UNICODE_TEXT_BYTES: usize = 256;
+
+struct InputRateLimiter {
+    tokens: f64,
+    max_burst: f64,
+    rate_per_sec: f64,
+    last: Instant,
+}
+
+impl InputRateLimiter {
+    fn new(rate_per_sec: f64, max_burst: f64) -> Self {
+        Self {
+            tokens: max_burst,
+            max_burst,
+            rate_per_sec,
+            last: Instant::now(),
+        }
+    }
+
+    fn allow_at(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * self.rate_per_sec).min(self.max_burst);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub struct InputInjector {
     bounds: RectBounds,
     last_move_seq: u32,
@@ -32,6 +66,9 @@ pub struct InputInjector {
     held_buttons: u8,
     pen_device: Option<HSYNTHETICPOINTERDEVICE>,
     pen_init_tried: bool,
+    pen_down: bool,
+    last_pen_pos: (u16, u16),
+    rate_limiter: InputRateLimiter,
 }
 
 unsafe impl Send for InputInjector {}
@@ -56,6 +93,9 @@ impl InputInjector {
             held_buttons: 0,
             pen_device: None,
             pen_init_tried: false,
+            pen_down: false,
+            last_pen_pos: (0, 0),
+            rate_limiter: InputRateLimiter::new(1000.0, 200.0),
         }
     }
 
@@ -64,6 +104,11 @@ impl InputInjector {
     }
 
     pub fn release_all(&mut self) {
+        if self.pen_down {
+            self.pen_down = false;
+            let (nx, ny) = self.last_pen_pos;
+            let _ = self.try_inject_pen(3, nx, ny, 0, 0, 0, false, false);
+        }
         let scans: Vec<u16> = self.held_scans.drain().collect();
         for sc in scans {
             send_scancode(sc, false);
@@ -78,7 +123,10 @@ impl InputInjector {
     }
 
     pub fn handle_binary(&mut self, data: &[u8]) {
-        if data.is_empty() {
+        if data.is_empty() || data.len() > MAX_INPUT_PACKET_BYTES {
+            return;
+        }
+        if !self.rate_limiter.allow_at(Instant::now()) {
             return;
         }
         match data[0] {
@@ -153,7 +201,7 @@ impl InputInjector {
             }
             0x07 if data.len() >= 3 => {
                 let byte_len = u16::from_le_bytes([data[1], data[2]]) as usize;
-                if data.len() < 3 + byte_len {
+                if byte_len > MAX_UNICODE_TEXT_BYTES || data.len() < 3 + byte_len {
                     return;
                 }
                 if let Ok(text) = std::str::from_utf8(&data[3..3 + byte_len]) {
@@ -170,6 +218,8 @@ impl InputInjector {
                 let tilt_y = i16::from_le_bytes([data[10], data[11]]);
                 let barrel = (flags & 0x04) != 0;
                 let eraser = (flags & 0x08) != 0;
+                self.last_pen_pos = (nx, ny);
+                self.pen_down = phase == 1 || phase == 2;
                 if self.try_inject_pen(phase, nx, ny, pressure_raw, tilt_x, tilt_y, barrel, eraser)
                 {
                     return;
@@ -536,4 +586,36 @@ fn lookup_scancode(code: &str) -> Option<u16> {
         "ContextMenu" => 0x5D | 0x80,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn rate_limiter_allows_burst_throttles_excess_and_refills() {
+        let mut rl = InputRateLimiter::new(1000.0, 5.0);
+        let t0 = Instant::now();
+        for _ in 0..5 {
+            assert!(rl.allow_at(t0));
+        }
+        assert!(!rl.allow_at(t0));
+        assert!(rl.allow_at(t0 + Duration::from_millis(2)));
+    }
+
+    #[test]
+    fn handle_binary_ignores_oversized_packet() {
+        let bounds = RectBounds {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let mut inj = InputInjector::new(bounds);
+        let oversized = vec![0x07u8; MAX_INPUT_PACKET_BYTES + 1];
+        inj.handle_binary(&oversized);
+        // Rate limiter should not even be consumed for rejected oversized packet
+        assert!(inj.rate_limiter.tokens >= 199.9);
+    }
 }

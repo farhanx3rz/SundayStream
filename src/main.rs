@@ -1,4 +1,5 @@
 mod audio;
+mod auth;
 mod capture;
 mod display;
 mod encoder;
@@ -10,7 +11,7 @@ mod rtp_packetizer;
 mod session;
 
 use std::collections::HashMap;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -27,13 +28,62 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 
+use crate::auth::AuthGate;
 use crate::display::{collect_host_ips, computer_name, enumerate_displays};
 use crate::encoder::probe_hardware_hevc;
 use crate::protocol::{
-    parse_bitrate_bps, parse_fps, parse_max_size, IceCandidatePayload, NdjsonReply, NdjsonRequest,
-    OfferPayload, UpdatePayload,
+    parse_bitrate_bps, parse_fps, parse_max_size, validate_offer_sdp, IceCandidatePayload,
+    NdjsonReply, NdjsonRequest, OfferPayload, UpdatePayload, MAX_NDJSON_LINE_BYTES,
 };
 use crate::session::StreamSession;
+
+enum BoundedLine {
+    Eof,
+    TooLarge,
+    Line(String),
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedLine> {
+    let mut buf = Vec::with_capacity(1024);
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            return Ok(BoundedLine::Line(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > max_bytes {
+                reader.consume(take);
+                return Ok(BoundedLine::TooLarge);
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            return Ok(BoundedLine::Line(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        let len = avail.len();
+        if buf.len() + len > max_bytes {
+            reader.consume(len);
+            loop {
+                let rest = reader.fill_buf()?;
+                if rest.is_empty() {
+                    break;
+                }
+                if let Some(pos) = rest.iter().position(|&b| b == b'\n') {
+                    reader.consume(pos + 1);
+                    break;
+                }
+                let rlen = rest.len();
+                reader.consume(rlen);
+            }
+            return Ok(BoundedLine::TooLarge);
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(len);
+    }
+}
 
 fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
@@ -96,11 +146,23 @@ fn main() {
         let sessions: Arc<Mutex<HashMap<String, Arc<StreamSession>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let process_ready_at_ms = now_epoch_ms();
+        let mut auth_gate = AuthGate::from_env();
 
         let stdin = io::stdin();
-        for line_res in stdin.lock().lines() {
-            let Ok(line) = line_res else {
-                break;
+        let mut reader = BufReader::new(stdin.lock());
+        loop {
+            let line = match read_bounded_line(&mut reader, MAX_NDJSON_LINE_BYTES) {
+                Ok(BoundedLine::Eof) => break,
+                Ok(BoundedLine::TooLarge) => {
+                    write_reply(&NdjsonReply::err(
+                        Value::String(String::new()),
+                        413,
+                        "Request exceeds 256 KiB limit",
+                    ));
+                    continue;
+                }
+                Ok(BoundedLine::Line(l)) => l,
+                Err(_) => break,
             };
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -120,6 +182,18 @@ fn main() {
 
             let req_id = req.id.clone();
             let cmd = req.cmd.as_str();
+            let req_token = req
+                .auth_token
+                .as_deref()
+                .or_else(|| req.payload.get("authToken").and_then(|v| v.as_str()))
+                .map(|s| s.to_string());
+
+            if cmd != "status" {
+                if let Err((code, msg)) = auth_gate.verify(req_token.as_deref()) {
+                    write_reply(&NdjsonReply::err(req_id, code, msg));
+                    continue;
+                }
+            }
 
             if cmd == "shutdown" {
                 rt.block_on(async {
@@ -142,6 +216,8 @@ fn main() {
                     &sessions,
                     &hevc_supported,
                     process_ready_at_ms,
+                    &auth_gate,
+                    req_token.as_deref(),
                 )
                 .await;
             });
@@ -187,17 +263,25 @@ async fn handle_command(
     sessions: &Mutex<HashMap<String, Arc<StreamSession>>>,
     hevc_flag: &AtomicBool,
     process_ready_at_ms: u64,
+    auth_gate: &AuthGate,
+    req_token: Option<&str>,
 ) {
     match cmd {
         "status" => {
             prune_expired(sessions).await;
-            let displays = enumerate_displays();
-            let ips = collect_host_ips();
+            let auth_required = auth_gate.auth_required();
+            let authed = auth_gate.is_valid_readonly(req_token);
+            let displays = if authed { enumerate_displays() } else { Vec::new() };
+            let ips = if authed { collect_host_ips() } else { Vec::new() };
             let hevc = hevc_flag.load(Ordering::Acquire);
             let codecs = if hevc { vec!["H265", "H264"] } else { vec!["H264"] };
             let map = sessions.lock().await;
-            let diags: Vec<_> = map.values().map(|s| s.diagnostics()).collect();
-            let connections = diags.len();
+            let diags: Vec<_> = if authed {
+                map.values().map(|s| s.diagnostics()).collect()
+            } else {
+                Vec::new()
+            };
+            let connections = if authed { diags.len() } else { 0 };
             write_reply(&NdjsonReply::ok(
                 req_id,
                 json!({
@@ -207,13 +291,13 @@ async fn handle_command(
                     "version": "sunday-stream-rust-2",
                     "processReadyAtMs": process_ready_at_ms,
                     "hevcSupported": hevc,
-                    "screenRecording": !displays.is_empty(),
+                    "screenRecording": authed && !displays.is_empty(),
                     "accessibility": true,
                     "stylus": true,
                     "sameDevice": false,
                     "localSettings": false,
                     "direct": true,
-                    "authRequired": false,
+                    "authRequired": auth_required,
                     "codecs": codecs,
                     "displays": displays,
                     "hostIps": ips,
@@ -262,6 +346,10 @@ async fn handle_command(
                 write_reply(&NdjsonReply::err(req_id, 400, "Missing sdp"));
                 return;
             };
+            if let Err(e) = validate_offer_sdp(&sdp) {
+                write_reply(&NdjsonReply::err(req_id, 400, e));
+                return;
+            }
 
             if let Some(existing_sid) = offer.session_id.filter(|s| !s.is_empty()) {
                 prune_expired(sessions).await;
@@ -352,7 +440,7 @@ async fn handle_command(
                 bitrate_bps,
                 offer.audio.unwrap_or(true),
                 offer.show_cursor.unwrap_or(false),
-                offer.allow_input.unwrap_or(true),
+                offer.allow_input.unwrap_or(false),
                 max_size,
                 offer.stun_server,
                 offer.ice_servers,
