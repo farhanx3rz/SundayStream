@@ -15,18 +15,20 @@
 
 ## Demos
 
+> **Harness Note:** Both demos below were recorded with [`bench/record_demos.py`](bench/record_demos.py) using a standalone Edge WebRTC client on a single Windows machine over **same-machine loopback** (not from an external app UI or two-machine network).
+
 ### Remote Control (Host Desktop vs. WebRTC Client)
 Real side-by-side recording of remote click, keyboard typing, and window drag sent over the WebRTC `"input"` DataChannel and injected via Win32 `SendInput` ([`bench/results/remote_control_demo.json`](bench/results/remote_control_demo.json)):
 
 <div align="center">
-  <img src="assets/demo.gif?v=p3" alt="SundayStream Real Remote Control Side-by-Side (Host Desktop vs WebRTC Client)" width="860" />
+  <img src="assets/demo.gif?v=p4" alt="SundayStream Real Remote Control Side-by-Side (Host Desktop vs WebRTC Client)" width="860" />
 </div>
 
-### Live View Connect & Stream (`1280×720 @ 60 FPS`, `15 Mbps` Cap)
-Real recording from clicking **Live View** through WebRTC negotiation into live moving `1280×720 @ 60 FPS` H.264 video, with all HUD metrics sampled from `getStats()` and `session_diag` ([`bench/results/live_demo_stream.json`](bench/results/live_demo_stream.json)):
+### Standalone Harness Connect & Stream (`1280×720 @ 60 FPS`, `15 Mbps` Cap)
+Real recording from clicking **Start WebRTC Stream** in the standalone benchmark client through WebRTC negotiation into live moving `1280×720 @ 60 FPS` H.264 video, with all HUD metrics sampled from `getStats()` and `session_diag` ([`bench/results/live_demo_stream.json`](bench/results/live_demo_stream.json)):
 
 <div align="center">
-  <img src="assets/live-demo.gif?v=p3" alt="SundayStream Live View Connect and 1280x720 60 FPS WebRTC Stream" width="860" />
+  <img src="assets/live-demo.gif?v=p4" alt="SundayStream Standalone Harness Connect and 1280x720 60 FPS WebRTC Stream" width="860" />
 </div>
 
 ---
@@ -71,37 +73,48 @@ flowchart LR
 
 ## Reproducible Benchmarks
 
-All streaming numbers below come from [`bench/results/live_demo_stream.json`](bench/results/live_demo_stream.json) recorded at commit `9a1d50c` on `AMD Radeon RX 9060 XT` / `Windows-11-10.0.26300-SP0` over `loopback` (`1280×720 @ 60 FPS`, `15 Mbps` cap).
+> **Single-Machine Loopback Caveat:** All measurements below were collected on **one Windows machine talking to itself (same-machine loopback)** at commit `18521fb` on `AMD Radeon RX 9060 XT` / `Windows-11-10.0.26300-SP0`. Even the STUN run only measures local STUN candidate-gathering overhead while both peers remain on the same machine; it does **not** measure two-machine internet latency, NAT traversal, or TURN relay performance.
+>
+> **Metric Scope:** `Avg Host Encode Time` measures GPU encode duration only and `Avg Network RTT` measures WebRTC transport round-trip time on loopback only; neither is total input-to-display latency.
 
-> **Note:** `Avg Host Encode Time` measures GPU encode duration only and `Avg Network RTT` measures WebRTC transport round-trip time only; neither is total input-to-display latency.
+### Sustained Stream (`1280×720 @ 60 FPS`, `15 Mbps` Cap — [`bench/results/live_demo_stream.json`](bench/results/live_demo_stream.json))
 
 | Metric | Measured Result |
 | :--- | :--- |
-| **Sustained Measurement Window** | `10.26 s` |
+| **Sustained Measurement Window** | `10.24 s` |
 | **Resolution / Target FPS / Bitrate Cap** | `1280×720 @ 60 FPS` (`15 Mbps` cap) |
-| **Cold-Edge Time to First Frame (single session)** | `940.1 ms` |
-| **Decoded Frames / Dropped Frames (10.26s)** | `608` / `1` |
-| **Sustained Client FPS** | `59.3 FPS` |
-| **Host Frames Encoded** | `855` |
-| **Avg Host Encode Time** | `4.53 ms / frame` |
-| **Avg Stream Bitrate** | `14.89 Mbps` |
-| **Avg RTP Jitter** | `0.7 ms` |
-| **Avg Network RTT (loopback)** | `0.0 ms` |
+| **Cold-Edge Time to First Frame (single session)** | `934.4 ms` |
+| **Decoded Frames / Dropped Frames (10.24 s)** | `604` / `0` |
+| **Sustained Client FPS** | `59.0 FPS` |
+| **Host Frames Encoded** | `846` |
+| **Avg Host Encode Time** | `4.49 ms / frame` |
+| **Avg Stream Bitrate** | `14.82 Mbps` |
+| **Avg RTP Jitter** | `0.3 ms` |
+| **Avg Network RTT (same-machine loopback)** | `0.0 ms` |
 | **Selected Candidate Pair** | `host/host` |
 | **Frame Queue Drops (`slabDrops`)** | `0` |
+| **Host CPU (`sunday_stream_host.exe`)** | `10.8%` of 1 core (`0.9%` of 12-core system) |
+| **Host Memory (`Working Set` / `Private Bytes`)** | `91.1 MB` avg (`92.6 MB` peak) / `88.0 MB` avg (`89.6 MB` peak) |
 | **Capture / Color / Encoder / Codec** | `dxgi` / `d3d11_video_processor` / `h264_mf_hardware` / `video/H264` |
 
-### Connection Time (10-Run Median, [`bench/connect_bench.py`](bench/connect_bench.py))
+### Connection Time (10-Run Same-Machine Loopback, [`bench/connect_bench.py`](bench/connect_bench.py))
 
-| Path | Offer → Answer (Median) | ICE + DTLS Connected (Median) | First Frame Shown (Median / P95) |
-| :--- | :--- | :--- | :--- |
-| **LAN (`loopback`)** | `42.5 ms` | `47.2 ms` | `215.2 ms` / `927.0 ms` |
-| **STUN (`stun.l.google.com:19302`)** | `157.0 ms` | `163.3 ms` | `299.8 ms` / `1009.7 ms` |
+| Path (Same Machine) | Answer Created (Median) | ICE + DTLS Connected (Median) | First Frame Shown (Median / P95) | Saved Results |
+| :--- | :--- | :--- | :--- | :--- |
+| **Same-Machine Loopback (No STUN)** | `43.0 ms` | `48.4 ms` | `228.9 ms` / `991.5 ms` | [`connect_bench_loopback.json`](bench/results/connect_bench_loopback.json) |
+| **Same-Machine Loopback + STUN Gathering (`stun.l.google.com:19302`)** | `163.0 ms` | `174.9 ms` | `365.4 ms` / `1537.4 ms` | [`connect_bench_stun_loopback.json`](bench/results/connect_bench_stun_loopback.json) |
+
+### Not Measured / Missing Evidence
+
+The following have **not** been benchmarked in this repository yet:
+- **End-to-end input-to-display latency** (glass-to-glass timing from synthetic input event to rendered remote frame update).
+- **Two-machine LAN, real internet, NAT traversal, and TURN relay benchmarks** (all current runs are single-machine loopback).
+- **Network impairment simulation** (packet loss, jitter, added RTT, and bandwidth-cap shaping); AIMD/BWE congestion control is currently verified by unit tests only.
 
 ### Reproduce Locally
 
 ```powershell
-# 1. Run Rust unit tests
+# 1. Run Rust unit & IPC integration tests
 cargo test
 
 # 2. Build release binary
@@ -110,9 +123,9 @@ cargo build --release
 # 3. Run 10-second WebRTC E2E benchmark in Microsoft Edge (requires Playwright + Pillow)
 python bench/webrtc_e2e_bench.py --duration 10 --fps 60 --width 1280 --height 720 --bitrate-mbps 15 --motion-window
 
-# 4. Run 10-run connection-time benchmark (LAN and STUN)
-python bench/connect_bench.py --runs 10
-python bench/connect_bench.py --runs 10 --stun stun.l.google.com:19302
+# 4. Run 10-run connection-time benchmarks and save JSON results
+python bench/connect_bench.py --runs 10 --out bench/results/connect_bench_loopback.json
+python bench/connect_bench.py --runs 10 --stun stun.l.google.com:19302 --out bench/results/connect_bench_stun_loopback.json
 
 # 5. Re-record both demo GIFs and save raw JSON results
 python bench/record_demos.py
@@ -122,8 +135,9 @@ python bench/record_demos.py
 
 ## Security & Known Limitations
 
+- **IPC Trust Boundary (Important):** `SUNDAY_STREAM_AUTH_TOKEN` **only** authenticates the local `stdin`/`stdout` NDJSON pipe between the parent controller process and `sunday_stream_host.exe`. It provides no internet-facing authentication, authorization, or transport security on its own; internet access control (user authentication, device ownership checks, scope enforcement, offline lock, TLS, and API rate limiting) depends entirely on the external backend/control plane (e.g., Sunday's backend, which lives outside this repository).
 - **Fail-closed IPC authentication (`auth.rs`, `main.rs`):** Set `SUNDAY_STREAM_AUTH_TOKEN` (minimum 16 characters) in the host environment and pass `"authToken"` on every NDJSON request. Without `SUNDAY_STREAM_AUTH_TOKEN` (unless `SUNDAY_STREAM_ALLOW_UNAUTHENTICATED=1` is explicitly set for local dev), `status` reports `authRequired: true` with redacted `displays`, `hostIps`, and `sessions`, and all privileged commands (`offer`, `ice_candidate`, `session_diag`, `session_update`, `session_close`, `control_state`, `shutdown`) fail closed with `401`. Verification uses constant-time comparison with a 5-failure / 30-second lockout (`429`).
-- **Least-privilege remote input (`main.rs`, `input.rs`):** `offer` defaults `allowInput` to `false` (view-only unless explicitly enabled), binary input packets are capped at 1024 bytes (`256` bytes for Unicode text) and rate-limited (`1000/s` steady, `200` burst), and held keys, mouse buttons, and `PT_PEN` contacts are released on disconnect or revocation.
+- **Least-privilege remote input (`main.rs`, `input.rs`):** `offer` defaults `allowInput` to `false` (view-only unless explicitly enabled), binary input packets are capped at 1024 bytes (`256` bytes for Unicode text) and rate-limited (`1000/s` steady, `200` burst) — with release events (`mouse-up`, `key-up`, `pen-up`) for currently held inputs bypassing the rate limiter so held keys or buttons cannot stick — and held keys, mouse buttons, and `PT_PEN` contacts are released on disconnect or revocation.
 - **Bounded signaling (`main.rs`, `protocol.rs`):** NDJSON lines are capped at `256 KiB` (`413`) and SDP offers are validated and capped at `128 KiB`.
 - **TURN support status:** The host accepts configurable STUN and TURN `iceServers` (`urls`, `username`, `credential`), verified by unit tests, but no TURN server is bundled and live TURN relay traversal has not yet been benchmarked against a deployed TURN server.
 - **No native multi-touch (`PT_TOUCH`) handler:** `src/input.rs` implements mouse, keyboard, and `PT_PEN` stylus injection; native multi-touch injection is not yet implemented.
@@ -175,11 +189,11 @@ SundayStream/
 | `session_close` | `sessionId` / `sessionID` | Tears down an active session and joins its video thread. |
 | `shutdown` | `{}` | Closes all active sessions and exits cleanly. |
 
-Example `status` and `session_close` requests:
+Example `status` and `session_close` requests (include `"authToken"` matching `SUNDAY_STREAM_AUTH_TOKEN`; omitting it causes `status` to return redacted metadata and `session_close` and all other privileged commands to fail closed with `401`):
 
 ```json
-{"id":1,"cmd":"status","payload":{}}
-{"id":2,"cmd":"session_close","payload":{"sessionId":"550e8400-e29b-41d4-a716-446655440000"}}
+{"id":1,"cmd":"status","authToken":"<SUNDAY_STREAM_AUTH_TOKEN>","payload":{}}
+{"id":2,"cmd":"session_close","authToken":"<SUNDAY_STREAM_AUTH_TOKEN>","payload":{"sessionId":"550e8400-e29b-41d4-a716-446655440000"}}
 ```
 
 ---
