@@ -167,7 +167,10 @@ mod tests {
     fn fail_closed_when_token_missing_or_short() {
         let mut g1 = AuthGate::with_token(None, false);
         assert!(g1.auth_required());
-        assert_eq!(g1.verify(None), Err((401, "Host authentication token not configured")));
+        assert_eq!(
+            g1.verify(None),
+            Err((401, "Host authentication token not configured"))
+        );
         assert!(!g1.is_valid_readonly(Some("anything")));
 
         let mut g2 = AuthGate::with_token(Some("too-short"), false);

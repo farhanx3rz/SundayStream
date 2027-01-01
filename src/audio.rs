@@ -65,7 +65,6 @@ fn run_supervisor_loop<F>(
 
 pub struct AudioLoopback {
     stop: Arc<AtomicBool>,
-    #[allow(dead_code)]
     restarts: Arc<AtomicU64>,
     handle: Option<JoinHandle<()>>,
 }
@@ -98,7 +97,6 @@ impl AudioLoopback {
         }
     }
 
-    #[allow(dead_code)]
     pub fn restart_count(&self) -> u64 {
         self.restarts.load(Ordering::Relaxed)
     }
@@ -129,9 +127,7 @@ unsafe fn get_device_id(device: &IMMDevice) -> Result<String, String> {
 }
 
 unsafe fn get_default_render_device_id(enumerator: &IMMDeviceEnumerator) -> Option<String> {
-    let dev = enumerator
-        .GetDefaultAudioEndpoint(eRender, eConsole)
-        .ok()?;
+    let dev = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
     get_device_id(&dev).ok()
 }
 
@@ -221,7 +217,9 @@ unsafe fn run_loopback(
             let mut data_ptr: *mut u8 = std::ptr::null_mut();
             let mut num_frames = 0u32;
             let mut flags = 0u32;
-            if let Err(e) = capture.GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None) {
+            if let Err(e) =
+                capture.GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+            {
                 let _ = audio_client.Stop();
                 return Err(format!("GetBuffer: {e}"));
             }

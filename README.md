@@ -188,13 +188,49 @@ Example `status` and `session_close` requests:
 
 ### Prerequisites
 - Windows 10 or Windows 11 (x64)
-- Rust toolchain (`stable`, MSVC target)
+- Rust toolchain (`stable`, MSVC target) with `rustfmt` and `clippy`
 - Hardware GPU with D3D11 / Media Foundation support (recommended; CPU OpenH264 fallback included)
 
 ```powershell
+cargo test
+cargo clippy --all-targets --all-features -- -D warnings
 cargo build --release
 # Output: target/release/sunday_stream_host.exe
 ```
+
+---
+
+## Configuration
+
+| Environment Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `SUNDAY_STREAM_AUTH_TOKEN` | *(required)* | Shared secret (`>= 16` chars) required via `"authToken"` on every privileged NDJSON request. |
+| `SUNDAY_STREAM_ALLOW_UNAUTHENTICATED` | `false` | Set to `1` or `true` only for isolated local development when running without `SUNDAY_STREAM_AUTH_TOKEN`. |
+
+---
+
+## Remote Access & STUN/TURN Setup
+
+- **Built into SundayStream:** WebRTC ICE/DTLS/SRTP transport, configurable `iceServers` (STUN + TURN UDP/TCP/TLS) and legacy `stunServer` on `offer`, trickle ICE (`ice_candidate`), and mDNS `.local` filtering.
+- **Provided by your control plane (e.g., Sunday):** Signaling relay over an authenticated channel, user/device pairing, and a TURN server (such as `coturn`) for symmetric NAT / CGNAT traversal. Without a deployed TURN server, worldwide connectivity across strict NATs is not guaranteed.
+
+---
+
+## Diagnostics & Troubleshooting
+
+- Query `status` for `authRequired`, `uptimeMs`, `processReadyAtMs`, `displays`, `hostIps`, `codecs`, and active `sessions`.
+- Query `session_diag` for `timings` (`offerReceivedMs`, `answerCreatedMs`, `iceConnectedMs`, `dtlsConnectedMs`, `firstFrameEncodedMs`, `firstRtpSentMs`), `bweTargetBps`, `rttMs`, `lossRate`, `slabDrops`, `audioRestarts`, `inputEventsAccepted`, `inputEventsRejected`, `disconnectedForMs`, `encoder`, `capture`, and `colorConvert`.
+- `ICodecAPI::SetValue` results and WASAPI audio recovery events are logged to `stderr` so `stdout` remains clean NDJSON.
+
+---
+
+## Hardware Compatibility
+
+| Component | Verified in This Repo | Notes |
+| :--- | :--- | :--- |
+| **AMD Radeon RX 9060 XT (Windows 11)** | Yes (`h264_mf_hardware`, `dxgi`, `d3d11_video_processor`) | CBR mode (`0`) with `ICodecAPI` applied pre-`SetOutputType` |
+| **NVIDIA / Intel Hardware MFT** | Not benchmarked here | Configured with PeakConstrainedVBR (`1`); requires hardware verification |
+| **OpenH264 CPU Fallback** | Yes (`cargo test` unit suite) | Automatic fallback when hardware MFT is unavailable |
 
 ---
 

@@ -44,9 +44,7 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::audio::AudioLoopback;
-use crate::capture::{
-    poll_cursor_shape, scale_bgra_even, CaptureOutcome, DesktopCapturer,
-};
+use crate::capture::{poll_cursor_shape, scale_bgra_even, CaptureOutcome, DesktopCapturer};
 use crate::encoder::{MfGpuAsyncEncoder, OpenH264Backend, VideoCodec};
 use crate::focus::TextFocusProbe;
 use crate::gpu_convert::GpuNv12Converter;
@@ -235,6 +233,9 @@ struct SharedState {
     ice_connected_ms: Arc<AtomicU64>,
     first_frame_encoded_ms: Arc<AtomicU64>,
     first_rtp_sent_ms: Arc<AtomicU64>,
+    disconnected_since_ms: Arc<AtomicU64>,
+    input_events_accepted: Arc<AtomicU64>,
+    input_events_rejected: Arc<AtomicU64>,
     client_video_ready: Arc<AtomicBool>,
     connected_signal: Arc<(Mutex<bool>, Condvar)>,
     conn_state: Arc<Mutex<String>>,
@@ -284,7 +285,6 @@ fn build_rtc_ice_servers(
                 urls,
                 username: cfg.username.unwrap_or_default(),
                 credential: cfg.credential.unwrap_or_default(),
-                ..Default::default()
             });
         }
     }
@@ -339,7 +339,8 @@ impl StreamSession {
     ) -> Result<(Arc<Self>, String), String> {
         let offer_rx_ms = now_epoch_ms();
         let offer_upper = offer_sdp.to_ascii_uppercase();
-        let offer_has_hevc = offer_upper.contains("H265/90000") || offer_upper.contains("HEVC/90000");
+        let offer_has_hevc =
+            offer_upper.contains("H265/90000") || offer_upper.contains("HEVC/90000");
         let req_codec = codec_pref.unwrap_or_default().to_ascii_uppercase();
         let pref_codec = preferred_codec.unwrap_or_default().to_ascii_uppercase();
 
@@ -510,6 +511,9 @@ impl StreamSession {
             ice_connected_ms: Arc::new(AtomicU64::new(0)),
             first_frame_encoded_ms: Arc::new(AtomicU64::new(0)),
             first_rtp_sent_ms: Arc::new(AtomicU64::new(0)),
+            disconnected_since_ms: Arc::new(AtomicU64::new(0)),
+            input_events_accepted: Arc::new(AtomicU64::new(0)),
+            input_events_rejected: Arc::new(AtomicU64::new(0)),
             client_video_ready: Arc::new(AtomicBool::new(false)),
             connected_signal: Arc::new((Mutex::new(false), Condvar::new())),
             conn_state: Arc::new(Mutex::new("new".to_string())),
@@ -564,13 +568,22 @@ impl StreamSession {
                     if st.connected_at_ms.load(Ordering::Relaxed) == 0 {
                         st.connected_at_ms.store(now_epoch_ms(), Ordering::Release);
                     }
+                    st.disconnected_since_ms.store(0, Ordering::Release);
                     st.force_keyframe.store(true, Ordering::Release);
                     let (lock, cv) = &*st.connected_signal;
                     if let Ok(mut ready) = lock.lock() {
                         *ready = true;
                         cv.notify_all();
                     }
-                } else if matches!(s, RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed) {
+                } else if s == RTCPeerConnectionState::Disconnected {
+                    set_timestamp_once(&st.disconnected_since_ms);
+                    if let Ok(mut inp) = st.input.lock() {
+                        inp.release_all();
+                    }
+                } else if matches!(
+                    s,
+                    RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+                ) {
                     st.closed.store(true, Ordering::Release);
                     let (lock, cv) = &*st.connected_signal;
                     if let Ok(mut ready) = lock.lock() {
@@ -590,7 +603,9 @@ impl StreamSession {
                 let name = match s {
                     RTCIceConnectionState::New => "new",
                     RTCIceConnectionState::Checking => "checking",
-                    RTCIceConnectionState::Connected | RTCIceConnectionState::Completed => "connected",
+                    RTCIceConnectionState::Connected | RTCIceConnectionState::Completed => {
+                        "connected"
+                    }
                     RTCIceConnectionState::Disconnected => "disconnected",
                     RTCIceConnectionState::Failed => "failed",
                     RTCIceConnectionState::Closed => "closed",
@@ -646,7 +661,11 @@ impl StreamSession {
                             let st3 = st_open.clone();
                             let dc3 = Arc::clone(&dc_open);
                             Box::pin(async move {
-                                let embedded = if st3.show_cursor.load(Ordering::Acquire) { 1u8 } else { 0u8 };
+                                let embedded = if st3.show_cursor.load(Ordering::Acquire) {
+                                    1u8
+                                } else {
+                                    0u8
+                                };
                                 let _ = dc3.send(&Bytes::copy_from_slice(&[0x10, embedded])).await;
                             })
                         }));
@@ -665,15 +684,29 @@ impl StreamSession {
                             }
                             if !msg.is_string {
                                 if !st_m.allow_input.load(Ordering::Acquire) {
+                                    st_m.input_events_rejected.fetch_add(1, Ordering::Relaxed);
                                     return;
                                 }
-                                let trigger_focus = (msg.data.len() == 11 && msg.data[0] == 0x03 && msg.data[2] == 0)
-                                    || (msg.data.len() == 20 && msg.data[0] == 0x09 && (msg.data[1] & 0x03) == 0x03);
-                                if let Ok(mut inp) = st_m.input.lock() {
-                                    inp.handle_binary(&msg.data);
+                                let trigger_focus = (msg.data.len() == 11
+                                    && msg.data[0] == 0x03
+                                    && msg.data[2] == 0)
+                                    || (msg.data.len() == 20
+                                        && msg.data[0] == 0x09
+                                        && (msg.data[1] & 0x03) == 0x03);
+                                let accepted = st_m
+                                    .input
+                                    .lock()
+                                    .map(|mut inp| inp.handle_binary(&msg.data))
+                                    .unwrap_or(false);
+                                if accepted {
+                                    st_m.input_events_accepted.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    st_m.input_events_rejected.fetch_add(1, Ordering::Relaxed);
                                 }
-                                if trigger_focus {
-                                    if let Ok(Some(probe)) = st_m.focus_probe.lock().map(|g| g.clone()) {
+                                if accepted && trigger_focus {
+                                    if let Ok(Some(probe)) =
+                                        st_m.focus_probe.lock().map(|g| g.clone())
+                                    {
                                         if let Ok(d) = st_m.display.lock() {
                                             probe.request(d.bounds);
                                         }
@@ -739,11 +772,14 @@ impl StreamSession {
                             let mut loss_updated = false;
                             for pkt in pkts {
                                 let any = pkt.as_any();
-                                if any.is::<PictureLossIndication>() || any.is::<FullIntraRequest>() {
+                                if any.is::<PictureLossIndication>() || any.is::<FullIntraRequest>()
+                                {
                                     st.force_keyframe.store(true, Ordering::Release);
                                 } else if any.is::<TransportLayerNack>() {
                                     st.nack_count.fetch_add(1, Ordering::Relaxed);
-                                } else if let Some(remb) = any.downcast_ref::<ReceiverEstimatedMaximumBitrate>() {
+                                } else if let Some(remb) =
+                                    any.downcast_ref::<ReceiverEstimatedMaximumBitrate>()
+                                {
                                     let max_cap = st.max_bitrate_bps.load(Ordering::Relaxed);
                                     let clamped = (remb.bitrate as u32).clamp(300_000, max_cap);
                                     st.target_bps.store(clamped, Ordering::Release);
@@ -758,8 +794,10 @@ impl StreamSession {
                                             let diff = now_c.wrapping_sub(rep.last_sender_report);
                                             let rtt_c = diff.saturating_sub(rep.delay);
                                             let rtt_ms = ((rtt_c as f64) / 65536.0) * 1000.0;
-                                            if rtt_ms.is_finite() && (0.0..5000.0).contains(&rtt_ms) {
-                                                st.rtt_ms_bits.store(rtt_ms.to_bits(), Ordering::Release);
+                                            if rtt_ms.is_finite() && (0.0..5000.0).contains(&rtt_ms)
+                                            {
+                                                st.rtt_ms_bits
+                                                    .store(rtt_ms.to_bits(), Ordering::Release);
                                             }
                                         }
                                     }
@@ -767,15 +805,18 @@ impl StreamSession {
                             }
                             if loss_updated {
                                 let bps = st.target_bps.load(Ordering::Relaxed);
-                                let loss = f64::from_bits(st.loss_rate_bits.load(Ordering::Relaxed));
+                                let loss =
+                                    f64::from_bits(st.loss_rate_bits.load(Ordering::Relaxed));
                                 // AIMD loss response
                                 let max_cap = st.max_bitrate_bps.load(Ordering::Relaxed);
                                 if loss >= 0.06 {
                                     let factor = (1.0 - 0.5 * loss).clamp(0.72, 0.88);
-                                    let next = ((bps as f64 * factor) as u32).clamp(300_000, max_cap);
+                                    let next =
+                                        ((bps as f64 * factor) as u32).clamp(300_000, max_cap);
                                     st.target_bps.store(next, Ordering::Release);
                                 } else if loss < 0.02 && bps < max_cap {
-                                    let next = ((bps as f64 * 1.15 + 250_000.0) as u32).clamp(300_000, max_cap);
+                                    let next = ((bps as f64 * 1.15 + 250_000.0) as u32)
+                                        .clamp(300_000, max_cap);
                                     st.target_bps.store(next, Ordering::Release);
                                 }
                                 evaluate_bwe_hysteresis(&st, &mut down_since, &mut up_since);
@@ -795,13 +836,8 @@ impl StreamSession {
         let offer_has_audio = remote_offer.sdp.contains("m=audio");
 
         if audio && offer_has_audio {
-            Self::attach_audio_internal(
-                &pc,
-                &state,
-                &audio_track_holder,
-                &audio_loopback_holder,
-            )
-            .await?;
+            Self::attach_audio_internal(&pc, &state, &audio_track_holder, &audio_loopback_holder)
+                .await?;
         }
 
         pc.set_remote_description(remote_offer)
@@ -964,7 +1000,11 @@ impl StreamSession {
         Ok(true)
     }
 
-    pub async fn renegotiate_offer(&self, offer_sdp: String, audio: bool) -> Result<String, String> {
+    pub async fn renegotiate_offer(
+        &self,
+        offer_sdp: String,
+        audio: bool,
+    ) -> Result<String, String> {
         let remote_offer = RTCSessionDescription::offer(offer_sdp)
             .map_err(|e| format!("Invalid SDP offer: {e}"))?;
         if audio && remote_offer.sdp.contains("m=audio") {
@@ -997,6 +1037,7 @@ impl StreamSession {
             .await
             .ok_or("Missing local description")?
             .sdp;
+        self.state.force_keyframe.store(true, Ordering::Release);
         Ok(local_sdp)
     }
 
@@ -1107,8 +1148,21 @@ impl StreamSession {
         let h = self.state.height.load(Ordering::Relaxed);
         let fps = self.state.fps.load(Ordering::Relaxed);
         let frames_encoded = self.state.frames_encoded.load(Ordering::Relaxed);
-        let total_encode_time = f64::from_bits(self.state.encode_seconds_bits.load(Ordering::Relaxed));
+        let total_encode_time =
+            f64::from_bits(self.state.encode_seconds_bits.load(Ordering::Relaxed));
         let power_efficient_encoder = !encoder.is_empty() && encoder.ends_with("_mf_hardware");
+        let audio_restarts = self
+            .audio_loopback
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.restart_count()))
+            .unwrap_or(0);
+        let disc_since = self.state.disconnected_since_ms.load(Ordering::Relaxed);
+        let disconnected_for_ms = if disc_since > 0 {
+            now_epoch_ms().saturating_sub(disc_since)
+        } else {
+            0
+        };
 
         SessionDiag {
             id: self.id.clone(),
@@ -1135,6 +1189,10 @@ impl StreamSession {
             loss_rate: f64::from_bits(self.state.loss_rate_bits.load(Ordering::Relaxed)),
             nack_count: self.state.nack_count.load(Ordering::Relaxed),
             slab_drops: self.state.slab_drops.load(Ordering::Relaxed),
+            audio_restarts,
+            input_events_accepted: self.state.input_events_accepted.load(Ordering::Relaxed),
+            input_events_rejected: self.state.input_events_rejected.load(Ordering::Relaxed),
+            disconnected_for_ms,
             allow_input: self.state.allow_input.load(Ordering::Acquire),
             bwe_scale_tier: self.state.bwe_scale_tier.load(Ordering::Relaxed),
             encoder_implementation: encoder.clone(),
@@ -1152,14 +1210,20 @@ impl StreamSession {
     }
 
     pub fn expired(&self) -> bool {
-        if self.state.closed.load(Ordering::Acquire) {
-            return true;
-        }
-        let connected = self.state.connected_at_ms.load(Ordering::Relaxed) > 0;
-        if !connected && self.created_at.elapsed() > Duration::from_secs(40) {
-            return true;
-        }
-        false
+        let closed = self.state.closed.load(Ordering::Acquire);
+        let connected_at_ms = self.state.connected_at_ms.load(Ordering::Relaxed);
+        let disc_since = self.state.disconnected_since_ms.load(Ordering::Relaxed);
+        let disconnected_for_ms = if disc_since > 0 {
+            now_epoch_ms().saturating_sub(disc_since)
+        } else {
+            0
+        };
+        is_session_expired(
+            closed,
+            connected_at_ms,
+            self.created_at.elapsed().as_secs(),
+            disconnected_for_ms,
+        )
     }
 
     pub async fn close(&self) {
@@ -1183,6 +1247,15 @@ impl StreamSession {
             }
         }
     }
+}
+
+fn is_session_expired(
+    closed: bool,
+    connected_at_ms: u64,
+    elapsed_since_create_s: u64,
+    disconnected_for_ms: u64,
+) -> bool {
+    closed || (connected_at_ms == 0 && elapsed_since_create_s > 40) || disconnected_for_ms > 30_000
 }
 
 fn compute_initial_bitrate_bps(max_bitrate_bps: u32) -> (u32, u32) {
@@ -1243,7 +1316,9 @@ fn evaluate_bwe_hysteresis(
     let tier = st.bwe_scale_tier.load(Ordering::Relaxed);
     let bps = st.target_bps.load(Ordering::Relaxed);
     let loss = f64::from_bits(st.loss_rate_bits.load(Ordering::Relaxed));
-    if let Some(next_tier) = evaluate_bwe_hysteresis_at(tier, bps, loss, Instant::now(), down_since, up_since) {
+    if let Some(next_tier) =
+        evaluate_bwe_hysteresis_at(tier, bps, loss, Instant::now(), down_since, up_since)
+    {
         st.bwe_scale_tier.store(next_tier, Ordering::Release);
         st.force_keyframe.store(true, Ordering::Release);
     }
@@ -1380,7 +1455,11 @@ fn run_video_loop(
     if !state.closed.load(Ordering::Acquire) {
         let show_cursor = state.show_cursor.load(Ordering::Acquire);
         match capturer.capture_frame(16, show_cursor, &mut raw_bgra) {
-            Ok(CaptureOutcome::GpuFrame { texture, width, height }) => {
+            Ok(CaptureOutcome::GpuFrame {
+                texture,
+                width,
+                height,
+            }) => {
                 raw_w = width;
                 raw_h = height;
                 last_gpu_tex = Some(texture);
@@ -1405,8 +1484,13 @@ fn run_video_loop(
     {
         let (lock, cv) = &*state.connected_signal;
         if let Ok(mut ready) = lock.lock() {
-            while !*ready && !state.closed.load(Ordering::Acquire) && state.connected_at_ms.load(Ordering::Acquire) == 0 {
-                let (g, _) = cv.wait_timeout(ready, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner());
+            while !*ready
+                && !state.closed.load(Ordering::Acquire)
+                && state.connected_at_ms.load(Ordering::Acquire) == 0
+            {
+                let (g, _) = cv
+                    .wait_timeout(ready, Duration::from_millis(50))
+                    .unwrap_or_else(|e| e.into_inner());
                 ready = g;
             }
         }
@@ -1457,9 +1541,17 @@ fn run_video_loop(
             }
         }
 
-        let timeout_ms = if last_gpu_tex.is_none() && raw_bgra.is_empty() { 40 } else { 4 };
+        let timeout_ms = if last_gpu_tex.is_none() && raw_bgra.is_empty() {
+            40
+        } else {
+            4
+        };
         let changed = match capturer.capture_frame(timeout_ms, show_cursor, &mut raw_bgra) {
-            Ok(CaptureOutcome::GpuFrame { texture, width, height }) => {
+            Ok(CaptureOutcome::GpuFrame {
+                texture,
+                width,
+                height,
+            }) => {
                 raw_w = width;
                 raw_h = height;
                 last_gpu_tex = Some(texture);
@@ -1520,9 +1612,17 @@ fn run_video_loop(
 
             // Fast zero-copy GPU path
             if !gpu_enc_failed {
-                if let (Some(dev), Some(src_tex)) = (capturer.d3d11_device().cloned(), last_gpu_tex.as_ref()) {
+                if let (Some(dev), Some(src_tex)) =
+                    (capturer.d3d11_device().cloned(), last_gpu_tex.as_ref())
+                {
                     if gpu_conv.is_none() {
-                        if let Ok(conv) = GpuNv12Converter::new(&dev, raw_w as u32, raw_h as u32, tw as u32, th as u32) {
+                        if let Ok(conv) = GpuNv12Converter::new(
+                            &dev,
+                            raw_w as u32,
+                            raw_h as u32,
+                            tw as u32,
+                            th as u32,
+                        ) {
                             gpu_conv = Some(conv);
                             if let Ok(mut cc) = state.color_convert_name.lock() {
                                 *cc = "d3d11_video_processor".to_string();
@@ -1530,7 +1630,15 @@ fn run_video_loop(
                         }
                     }
                     if gpu_enc.as_ref().is_none_or(|e| e.dimensions() != (tw, th)) {
-                        match MfGpuAsyncEncoder::try_new(&dev, capturer.vendor_id(), codec, tw, th, fps, bps) {
+                        match MfGpuAsyncEncoder::try_new(
+                            &dev,
+                            capturer.vendor_id(),
+                            codec,
+                            tw,
+                            th,
+                            fps,
+                            bps,
+                        ) {
                             Ok(enc) => {
                                 if let Ok(mut en) = state.encoder_name.lock() {
                                     *en = enc.name().to_string();
@@ -1546,7 +1654,13 @@ fn run_video_loop(
                     }
                     if let (Some(conv), Some(enc)) = (gpu_conv.as_mut(), gpu_enc.as_mut()) {
                         enc.set_bitrate(bps);
-                        match conv.convert(src_tex, raw_w as u32, raw_h as u32, tw as u32, th as u32) {
+                        match conv.convert(
+                            src_tex,
+                            raw_w as u32,
+                            raw_h as u32,
+                            tw as u32,
+                            th as u32,
+                        ) {
                             Ok(nv12_tex) => match enc.encode_gpu_nv12(&nv12_tex, force_kf) {
                                 Ok(pkt) => encoded_pkt = pkt,
                                 Err(e) => {
@@ -1578,7 +1692,9 @@ fn run_video_loop(
                         capturer.d3d11_context(),
                         last_gpu_tex.as_ref(),
                     ) {
-                        let _ = unsafe { readback_gpu_bgra(dev, ctx, src_tex, raw_w, raw_h, &mut raw_bgra) };
+                        let _ = unsafe {
+                            readback_gpu_bgra(dev, ctx, src_tex, raw_w, raw_h, &mut raw_bgra)
+                        };
                     }
                 }
                 if !raw_bgra.is_empty() {
@@ -1627,7 +1743,9 @@ fn run_video_loop(
                 let kf_encoded = is_keyframe(codec, &pkt.data);
                 let outcome = frame_slot.push(pkt.data, rtp_ts_90k, kf_encoded);
                 if outcome.dropped_count > 0 {
-                    state.slab_drops.fetch_add(outcome.dropped_count, Ordering::Relaxed);
+                    state
+                        .slab_drops
+                        .fetch_add(outcome.dropped_count, Ordering::Relaxed);
                 }
                 if outcome.request_keyframe {
                     state.force_keyframe.store(true, Ordering::Release);
@@ -1675,7 +1793,11 @@ unsafe fn readback_gpu_bgra(
     let src_ptr = mapped.pData as *const u8;
     let pitch = mapped.RowPitch as usize;
     for y in 0..h as usize {
-        std::ptr::copy_nonoverlapping(src_ptr.add(y * pitch), out.as_mut_ptr().add(y * row_bytes), row_bytes);
+        std::ptr::copy_nonoverlapping(
+            src_ptr.add(y * pitch),
+            out.as_mut_ptr().add(y * row_bytes),
+            row_bytes,
+        );
     }
     ctx.Unmap(&staging, 0);
     Ok(())
@@ -1764,43 +1886,94 @@ mod tests {
         let mut up = None;
 
         // Tier 0 -> 1 requires bps < 2_500_000 sustained for >= 2500ms
-        assert_eq!(evaluate_bwe_hysteresis_at(0, 1_500_000, 0.0, t0, &mut down, &mut up), None);
         assert_eq!(
-            evaluate_bwe_hysteresis_at(0, 1_500_000, 0.0, t0 + Duration::from_millis(2400), &mut down, &mut up),
+            evaluate_bwe_hysteresis_at(0, 1_500_000, 0.0, t0, &mut down, &mut up),
             None
         );
         assert_eq!(
-            evaluate_bwe_hysteresis_at(0, 1_500_000, 0.0, t0 + Duration::from_millis(2500), &mut down, &mut up),
+            evaluate_bwe_hysteresis_at(
+                0,
+                1_500_000,
+                0.0,
+                t0 + Duration::from_millis(2400),
+                &mut down,
+                &mut up
+            ),
+            None
+        );
+        assert_eq!(
+            evaluate_bwe_hysteresis_at(
+                0,
+                1_500_000,
+                0.0,
+                t0 + Duration::from_millis(2500),
+                &mut down,
+                &mut up
+            ),
             Some(1)
         );
 
         // Tier 1 -> 0 requires bps >= 3_200_000 and loss < 0.02 sustained for >= 6000ms
         let t1 = t0 + Duration::from_secs(10);
-        assert_eq!(evaluate_bwe_hysteresis_at(1, 3_500_000, 0.0, t1, &mut down, &mut up), None);
         assert_eq!(
-            evaluate_bwe_hysteresis_at(1, 3_500_000, 0.0, t1 + Duration::from_millis(5900), &mut down, &mut up),
+            evaluate_bwe_hysteresis_at(1, 3_500_000, 0.0, t1, &mut down, &mut up),
             None
         );
         assert_eq!(
-            evaluate_bwe_hysteresis_at(1, 3_500_000, 0.0, t1 + Duration::from_millis(6000), &mut down, &mut up),
+            evaluate_bwe_hysteresis_at(
+                1,
+                3_500_000,
+                0.0,
+                t1 + Duration::from_millis(5900),
+                &mut down,
+                &mut up
+            ),
+            None
+        );
+        assert_eq!(
+            evaluate_bwe_hysteresis_at(
+                1,
+                3_500_000,
+                0.0,
+                t1 + Duration::from_millis(6000),
+                &mut down,
+                &mut up
+            ),
             Some(0)
         );
     }
 
     #[test]
     fn compute_initial_bitrate_bps_respects_low_and_high_caps() {
-        assert_eq!(compute_initial_bitrate_bps(15_000_000), (15_000_000, 15_000_000));
-        assert_eq!(compute_initial_bitrate_bps(3_000_000), (3_000_000, 3_000_000));
-        assert_eq!(compute_initial_bitrate_bps(50_000_000), (50_000_000, 25_000_000));
+        assert_eq!(
+            compute_initial_bitrate_bps(15_000_000),
+            (15_000_000, 15_000_000)
+        );
+        assert_eq!(
+            compute_initial_bitrate_bps(3_000_000),
+            (3_000_000, 3_000_000)
+        );
+        assert_eq!(
+            compute_initial_bitrate_bps(50_000_000),
+            (50_000_000, 25_000_000)
+        );
         assert_eq!(compute_initial_bitrate_bps(100_000), (300_000, 300_000));
     }
 
     #[test]
     fn is_mdns_candidate_filters_dot_local() {
-        assert!(is_mdns_candidate("candidate:1 1 udp 2113937151 abc-123.local 50000 typ host"));
-        assert!(is_mdns_candidate("candidate:1 1 udp 2113937151 ABC.LOCAL 50000 typ host"));
-        assert!(!is_mdns_candidate("candidate:1 1 udp 2130706431 192.168.1.3 50000 typ host"));
-        assert!(!is_mdns_candidate("candidate:2 1 udp 1694498815 203.0.113.5 55555 typ srflx"));
+        assert!(is_mdns_candidate(
+            "candidate:1 1 udp 2113937151 abc-123.local 50000 typ host"
+        ));
+        assert!(is_mdns_candidate(
+            "candidate:1 1 udp 2113937151 ABC.LOCAL 50000 typ host"
+        ));
+        assert!(!is_mdns_candidate(
+            "candidate:1 1 udp 2130706431 192.168.1.3 50000 typ host"
+        ));
+        assert!(!is_mdns_candidate(
+            "candidate:2 1 udp 1694498815 203.0.113.5 55555 typ srflx"
+        ));
     }
 
     #[test]
@@ -1829,5 +2002,38 @@ mod tests {
         assert!(has_stun && has_turn);
         assert_eq!(built[1].username, "u");
         assert_eq!(built[1].credential, "p");
+    }
+
+    #[test]
+    fn session_expiry_rules() {
+        assert!(is_session_expired(true, 100, 1, 0));
+        assert!(!is_session_expired(false, 0, 40, 0));
+        assert!(is_session_expired(false, 0, 41, 0));
+        assert!(!is_session_expired(false, 100, 120, 30_000));
+        assert!(is_session_expired(false, 100, 120, 30_001));
+    }
+
+    #[tokio::test]
+    async fn latest_frame_slot_concurrent_saturation_stress() {
+        let slot = Arc::new(LatestFrameSlot::new());
+        let prod_slot = Arc::clone(&slot);
+        let prod = tokio::spawn(async move {
+            for i in 0..5000u32 {
+                let is_kf = i % 25 == 0;
+                let payload = vec![if is_kf { 0x65 } else { 0x41 }; 128];
+                let _ = prod_slot.push(payload, i * 1500, is_kf);
+                if i % 50 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            prod_slot.close();
+        });
+        let mut received = 0usize;
+        while let Some((data, _ts)) = slot.take().await {
+            assert_eq!(data.len(), 128);
+            received += 1;
+        }
+        prod.await.unwrap();
+        assert!(received > 0);
     }
 }

@@ -2,6 +2,10 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use windows::Win32::Foundation::POINT;
+use windows::Win32::UI::Controls::{
+    CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
+    POINTER_FEEDBACK_DEFAULT, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
@@ -9,10 +13,6 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
     MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
     VIRTUAL_KEY,
-};
-use windows::Win32::UI::Controls::{
-    CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
-    POINTER_FEEDBACK_DEFAULT, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
 };
 use windows::Win32::UI::Input::Pointer::{
     InjectSyntheticPointerInput, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE,
@@ -71,13 +71,14 @@ pub struct InputInjector {
     rate_limiter: InputRateLimiter,
 }
 
+// SAFETY: InputInjector owns its HSYNTHETICPOINTERDEVICE handle and is protected by a Mutex.
 unsafe impl Send for InputInjector {}
 
 impl Drop for InputInjector {
     fn drop(&mut self) {
         if let Some(dev) = self.pen_device.take() {
             unsafe {
-                let _ = DestroySyntheticPointerDevice(dev);
+                DestroySyntheticPointerDevice(dev);
             }
         }
     }
@@ -122,25 +123,26 @@ impl InputInjector {
         }
     }
 
-    pub fn handle_binary(&mut self, data: &[u8]) {
+    pub fn handle_binary(&mut self, data: &[u8]) -> bool {
         if data.is_empty() || data.len() > MAX_INPUT_PACKET_BYTES {
-            return;
+            return false;
         }
         if !self.rate_limiter.allow_at(Instant::now()) {
-            return;
+            return false;
         }
         match data[0] {
             0x01 if data.len() >= 10 => {
                 let nx = u16::from_le_bytes([data[2], data[3]]);
                 let ny = u16::from_le_bytes([data[4], data[5]]);
                 let seq = u32::from_le_bytes([data[6], data[7], data[8], data[9]]);
-                if self.has_move_seq && seq.wrapping_sub(self.last_move_seq) > 0x8000_0000 {
-                    return;
+                if is_stale_move_seq(self.has_move_seq, self.last_move_seq, seq) {
+                    return false;
                 }
                 self.last_move_seq = seq;
                 self.has_move_seq = true;
                 let (ax, ay) = self.map_abs(nx, ny);
                 send_mouse_move(ax, ay);
+                true
             }
             0x02 if data.len() >= 11 => {
                 let btn = data[2];
@@ -151,6 +153,7 @@ impl InputInjector {
                     self.held_buttons |= 1 << btn;
                 }
                 send_mouse_button(btn, true, ax, ay);
+                true
             }
             0x03 if data.len() >= 11 => {
                 let btn = data[2];
@@ -161,6 +164,7 @@ impl InputInjector {
                     self.held_buttons &= !(1 << btn);
                 }
                 send_mouse_button(btn, false, ax, ay);
+                true
             }
             0x04 if data.len() >= 15 => {
                 let flags = data[2];
@@ -172,7 +176,11 @@ impl InputInjector {
                     let (ax, ay) = self.map_abs(nx, ny);
                     send_mouse_move(ax, ay);
                 }
-                let scale = if (flags & 0x01) != 0 { 1.0f32 } else { 120.0f32 };
+                let scale = if (flags & 0x01) != 0 {
+                    1.0f32
+                } else {
+                    120.0f32
+                };
                 if dy.is_finite() && dy.abs() > 0.001 {
                     let delta = (-dy * scale).round().clamp(-32767.0, 32767.0) as i32;
                     send_wheel(false, delta);
@@ -181,12 +189,13 @@ impl InputInjector {
                     let delta = (dx * scale).round().clamp(-32767.0, 32767.0) as i32;
                     send_wheel(true, delta);
                 }
+                true
             }
             0x05 | 0x06 if data.len() >= 4 => {
                 let down = data[0] == 0x05;
                 let code_len = data[3] as usize;
                 if data.len() < 4 + code_len {
-                    return;
+                    return false;
                 }
                 if let Ok(code) = std::str::from_utf8(&data[4..4 + code_len]) {
                     if let Some(sc) = lookup_scancode(code) {
@@ -196,17 +205,21 @@ impl InputInjector {
                             self.held_scans.remove(&sc);
                         }
                         send_scancode(sc, down);
+                        return true;
                     }
                 }
+                false
             }
             0x07 if data.len() >= 3 => {
                 let byte_len = u16::from_le_bytes([data[1], data[2]]) as usize;
                 if byte_len > MAX_UNICODE_TEXT_BYTES || data.len() < 3 + byte_len {
-                    return;
+                    return false;
                 }
                 if let Ok(text) = std::str::from_utf8(&data[3..3 + byte_len]) {
                     send_unicode_text(text);
+                    return true;
                 }
+                false
             }
             0x09 if data.len() >= 20 => {
                 let flags = data[1];
@@ -222,7 +235,7 @@ impl InputInjector {
                 self.pen_down = phase == 1 || phase == 2;
                 if self.try_inject_pen(phase, nx, ny, pressure_raw, tilt_x, tilt_y, barrel, eraser)
                 {
-                    return;
+                    return true;
                 }
                 let (ax, ay) = self.map_abs(nx, ny);
                 let btn = if barrel { 2 } else { 0 };
@@ -237,29 +250,33 @@ impl InputInjector {
                     }
                     _ => send_mouse_move(ax, ay),
                 }
+                true
             }
-            _ => {}
+            _ => false,
         }
     }
 
     fn map_abs(&self, nx: u16, ny: u16) -> (i32, i32) {
         let fx = (nx as f64) / 65535.0;
         let fy = (ny as f64) / 65535.0;
-        let px = self.bounds.left as f64
-            + fx * (self.bounds.width() - 1).max(0) as f64;
-        let py = self.bounds.top as f64
-            + fy * (self.bounds.height() - 1).max(0) as f64;
+        let px = self.bounds.left as f64 + fx * (self.bounds.width() - 1).max(0) as f64;
+        let py = self.bounds.top as f64 + fy * (self.bounds.height() - 1).max(0) as f64;
         unsafe {
             let vx = GetSystemMetrics(SM_XVIRTUALSCREEN) as f64;
             let vy = GetSystemMetrics(SM_YVIRTUALSCREEN) as f64;
             let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as f64;
             let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as f64;
-            let ax = (((px - vx) + 0.5) * 65536.0 / vw).round().clamp(0.0, 65535.0) as i32;
-            let ay = (((py - vy) + 0.5) * 65536.0 / vh).round().clamp(0.0, 65535.0) as i32;
+            let ax = (((px - vx) + 0.5) * 65536.0 / vw)
+                .round()
+                .clamp(0.0, 65535.0) as i32;
+            let ay = (((py - vy) + 0.5) * 65536.0 / vh)
+                .round()
+                .clamp(0.0, 65535.0) as i32;
             (ax, ay)
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_inject_pen(
         &mut self,
         phase: u8,
@@ -274,15 +291,18 @@ impl InputInjector {
         unsafe {
             if self.pen_device.is_none() && !self.pen_init_tried {
                 self.pen_init_tried = true;
-                self.pen_device = CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT).ok();
+                self.pen_device =
+                    CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT).ok();
             }
             let Some(dev) = self.pen_device else {
                 return false;
             };
             let px = self.bounds.left
-                + (((nx as f64) / 65535.0) * (self.bounds.width() - 1).max(0) as f64).round() as i32;
+                + (((nx as f64) / 65535.0) * (self.bounds.width() - 1).max(0) as f64).round()
+                    as i32;
             let py = self.bounds.top
-                + (((ny as f64) / 65535.0) * (self.bounds.height() - 1).max(0) as f64).round() as i32;
+                + (((ny as f64) / 65535.0) * (self.bounds.height() - 1).max(0) as f64).round()
+                    as i32;
 
             let mut pflags = POINTER_FLAG_INRANGE;
             match phase {
@@ -339,6 +359,10 @@ impl InputInjector {
             InjectSyntheticPointerInput(dev, &[pti]).is_ok()
         }
     }
+}
+
+fn is_stale_move_seq(has_move_seq: bool, last_move_seq: u32, seq: u32) -> bool {
+    has_move_seq && seq.wrapping_sub(last_move_seq) > 0x8000_0000
 }
 
 fn send_mouse_move(ax: i32, ay: i32) {
@@ -617,5 +641,33 @@ mod tests {
         inj.handle_binary(&oversized);
         // Rate limiter should not even be consumed for rejected oversized packet
         assert!(inj.rate_limiter.tokens >= 199.9);
+    }
+
+    #[test]
+    fn move_sequence_wraparound_and_out_of_order_rejection() {
+        assert!(!is_stale_move_seq(false, 0, 1));
+        assert!(!is_stale_move_seq(true, 10, 11));
+        assert!(is_stale_move_seq(true, 10, 9));
+        assert!(!is_stale_move_seq(true, u32::MAX, 0));
+        assert!(is_stale_move_seq(true, 0, u32::MAX));
+    }
+
+    #[test]
+    fn malformed_and_truncated_packets_rejected() {
+        let bounds = RectBounds {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let mut inj = InputInjector::new(bounds);
+        assert!(!inj.handle_binary(&[]));
+        assert!(!inj.handle_binary(&[0x01, 0, 0])); // short move
+        assert!(!inj.handle_binary(&[0x02, 0, 0])); // short btn down
+        assert!(!inj.handle_binary(&[0x04, 0, 0])); // short wheel
+        assert!(!inj.handle_binary(&[0x05, 0, 0, 4, b'K'])); // short key
+        assert!(!inj.handle_binary(&[0x07, 10, 0, b'a'])); // short unicode
+        assert!(!inj.handle_binary(&[0x09, 1, 0])); // short pen
+        assert!(!inj.handle_binary(&[0xFF, 0, 0, 0])); // unknown opcode
     }
 }

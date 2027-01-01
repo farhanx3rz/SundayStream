@@ -135,6 +135,10 @@ pub struct SessionDiag {
     pub loss_rate: f64,
     pub nack_count: u64,
     pub slab_drops: u64,
+    pub audio_restarts: u64,
+    pub input_events_accepted: u64,
+    pub input_events_rejected: u64,
+    pub disconnected_for_ms: u64,
     pub allow_input: bool,
     pub bwe_scale_tier: i32,
     pub encoder_implementation: String,
@@ -278,7 +282,10 @@ pub fn parse_max_size(
 ) -> Result<Option<(i32, i32)>, String> {
     if let Some(obj) = max_size {
         let w = obj.width.or(obj.max_width).ok_or("Invalid capture size")?;
-        let h = obj.height.or(obj.max_height).ok_or("Invalid capture size")?;
+        let h = obj
+            .height
+            .or(obj.max_height)
+            .ok_or("Invalid capture size")?;
         if (w == 0 && h == 0) || ((320..=16384).contains(&w) && (320..=16384).contains(&h)) {
             return Ok(Some((w as i32, h as i32)));
         }
@@ -328,9 +335,18 @@ mod tests {
             max_width: None,
             max_height: None,
         });
-        assert_eq!(parse_max_size(&obj, None, None, None), Ok(Some((1920, 1080))));
-        assert_eq!(parse_max_size(&None, Some(true), Some(1280), Some(720)), Ok(Some((1280, 720))));
-        assert_eq!(parse_max_size(&None, Some(true), Some(0), Some(0)), Ok(Some((0, 0))));
+        assert_eq!(
+            parse_max_size(&obj, None, None, None),
+            Ok(Some((1920, 1080)))
+        );
+        assert_eq!(
+            parse_max_size(&None, Some(true), Some(1280), Some(720)),
+            Ok(Some((1280, 720)))
+        );
+        assert_eq!(
+            parse_max_size(&None, Some(true), Some(0), Some(0)),
+            Ok(Some((0, 0)))
+        );
         assert!(parse_max_size(&None, Some(true), Some(100), Some(100)).is_err());
     }
 

@@ -51,7 +51,9 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
             if buf.is_empty() {
                 return Ok(BoundedLine::Eof);
             }
-            return Ok(BoundedLine::Line(String::from_utf8_lossy(&buf).into_owned()));
+            return Ok(BoundedLine::Line(
+                String::from_utf8_lossy(&buf).into_owned(),
+            ));
         }
         if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
             let take = pos + 1;
@@ -61,7 +63,9 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
             }
             buf.extend_from_slice(&avail[..take]);
             reader.consume(take);
-            return Ok(BoundedLine::Line(String::from_utf8_lossy(&buf).into_owned()));
+            return Ok(BoundedLine::Line(
+                String::from_utf8_lossy(&buf).into_owned(),
+            ));
         }
         let len = avail.len();
         if buf.len() + len > max_bytes {
@@ -208,18 +212,14 @@ fn main() {
                 break;
             }
 
+            let ctx = HostCtx {
+                sessions: &sessions,
+                hevc_flag: &hevc_supported,
+                process_ready_at_ms,
+                auth_gate: &auth_gate,
+            };
             rt.block_on(async {
-                handle_command(
-                    req_id,
-                    cmd,
-                    req.payload,
-                    &sessions,
-                    &hevc_supported,
-                    process_ready_at_ms,
-                    &auth_gate,
-                    req_token.as_deref(),
-                )
-                .await;
+                handle_command(req_id, cmd, req.payload, &ctx, req_token.as_deref()).await;
             });
         }
 
@@ -256,25 +256,45 @@ async fn prune_expired(sessions: &Mutex<HashMap<String, Arc<StreamSession>>>) {
     }
 }
 
+struct HostCtx<'a> {
+    sessions: &'a Mutex<HashMap<String, Arc<StreamSession>>>,
+    hevc_flag: &'a AtomicBool,
+    process_ready_at_ms: u64,
+    auth_gate: &'a AuthGate,
+}
+
 async fn handle_command(
     req_id: Value,
     cmd: &str,
     payload: Value,
-    sessions: &Mutex<HashMap<String, Arc<StreamSession>>>,
-    hevc_flag: &AtomicBool,
-    process_ready_at_ms: u64,
-    auth_gate: &AuthGate,
+    ctx: &HostCtx<'_>,
     req_token: Option<&str>,
 ) {
+    let sessions = ctx.sessions;
+    let hevc_flag = ctx.hevc_flag;
+    let process_ready_at_ms = ctx.process_ready_at_ms;
+    let auth_gate = ctx.auth_gate;
     match cmd {
         "status" => {
             prune_expired(sessions).await;
             let auth_required = auth_gate.auth_required();
             let authed = auth_gate.is_valid_readonly(req_token);
-            let displays = if authed { enumerate_displays() } else { Vec::new() };
-            let ips = if authed { collect_host_ips() } else { Vec::new() };
+            let displays = if authed {
+                enumerate_displays()
+            } else {
+                Vec::new()
+            };
+            let ips = if authed {
+                collect_host_ips()
+            } else {
+                Vec::new()
+            };
             let hevc = hevc_flag.load(Ordering::Acquire);
-            let codecs = if hevc { vec!["H265", "H264"] } else { vec!["H264"] };
+            let codecs = if hevc {
+                vec!["H265", "H264"]
+            } else {
+                vec!["H264"]
+            };
             let map = sessions.lock().await;
             let diags: Vec<_> = if authed {
                 map.values().map(|s| s.diagnostics()).collect()
@@ -282,6 +302,7 @@ async fn handle_command(
                 Vec::new()
             };
             let connections = if authed { diags.len() } else { 0 };
+            let uptime_ms = now_epoch_ms().saturating_sub(process_ready_at_ms);
             write_reply(&NdjsonReply::ok(
                 req_id,
                 json!({
@@ -290,6 +311,7 @@ async fn handle_command(
                     "deviceType": "pc",
                     "version": "sunday-stream-rust-2",
                     "processReadyAtMs": process_ready_at_ms,
+                    "uptimeMs": uptime_ms,
                     "hevcSupported": hevc,
                     "screenRecording": authed && !displays.is_empty(),
                     "accessibility": true,
@@ -338,7 +360,11 @@ async fn handle_command(
             let offer: OfferPayload = match serde_json::from_value(payload) {
                 Ok(p) => p,
                 Err(e) => {
-                    write_reply(&NdjsonReply::err(req_id, 400, format!("Invalid offer payload: {e}")));
+                    write_reply(&NdjsonReply::err(
+                        req_id,
+                        400,
+                        format!("Invalid offer payload: {e}"),
+                    ));
                     return;
                 }
             };
@@ -394,13 +420,14 @@ async fn handle_command(
                     return;
                 }
             };
-            let max_size = match parse_max_size(&offer.max_size, None, offer.max_width, offer.max_height) {
-                Ok(v) => v,
-                Err(e) => {
-                    write_reply(&NdjsonReply::err(req_id, 400, e));
-                    return;
-                }
-            };
+            let max_size =
+                match parse_max_size(&offer.max_size, None, offer.max_width, offer.max_height) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        write_reply(&NdjsonReply::err(req_id, 400, e));
+                        return;
+                    }
+                };
 
             let displays = enumerate_displays();
             if displays.is_empty() {
@@ -485,7 +512,11 @@ async fn handle_command(
             let upd: UpdatePayload = match serde_json::from_value(payload) {
                 Ok(u) => u,
                 Err(e) => {
-                    write_reply(&NdjsonReply::err(req_id, 400, format!("Invalid update payload: {e}")));
+                    write_reply(&NdjsonReply::err(
+                        req_id,
+                        400,
+                        format!("Invalid update payload: {e}"),
+                    ));
                     return;
                 }
             };
@@ -591,6 +622,10 @@ async fn handle_command(
             }
             write_reply(&NdjsonReply::ok(req_id, json!({ "closed": closed })));
         }
-        _ => write_reply(&NdjsonReply::err(req_id, 400, "Unknown stream host command")),
+        _ => write_reply(&NdjsonReply::err(
+            req_id,
+            400,
+            "Unknown stream host command",
+        )),
     }
 }

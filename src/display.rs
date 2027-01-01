@@ -59,8 +59,10 @@ unsafe extern "system" fn enum_monitor_cb(
     }
 
     let dev_name = wide_slice_to_string(&mi.szDevice);
-    let mut dm = DEVMODEW::default();
-    dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+    let mut dm = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
     let has_mode = EnumDisplaySettingsW(
         windows::core::PCWSTR(mi.szDevice.as_ptr()),
         ENUM_CURRENT_SETTINGS,

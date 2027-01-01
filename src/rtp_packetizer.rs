@@ -37,8 +37,7 @@ pub fn split_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
     let mut nalu_start: Option<usize> = None;
 
     while i < data.len() {
-        let sc_len = if i + 2 < data.len() && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1
-        {
+        let sc_len = if i + 2 < data.len() && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
             3
         } else if i + 3 < data.len()
             && data[i] == 0
@@ -72,16 +71,18 @@ pub fn split_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
 }
 
 pub fn is_keyframe(codec: VideoCodec, annex_b: &[u8]) -> bool {
-    split_annex_b_nalus(annex_b).into_iter().any(|nalu| match codec {
-        VideoCodec::H264 => !nalu.is_empty() && (nalu[0] & 0x1F) == 5,
-        VideoCodec::H265 => {
-            if nalu.len() < 2 {
-                return false;
+    split_annex_b_nalus(annex_b)
+        .into_iter()
+        .any(|nalu| match codec {
+            VideoCodec::H264 => !nalu.is_empty() && (nalu[0] & 0x1F) == 5,
+            VideoCodec::H265 => {
+                if nalu.len() < 2 {
+                    return false;
+                }
+                let nal_type = (nalu[0] >> 1) & 0x3F;
+                (16..=21).contains(&nal_type)
             }
-            let nal_type = (nalu[0] >> 1) & 0x3F;
-            (16..=21).contains(&nal_type)
-        }
-    })
+        })
 }
 
 pub fn packetize_annex_b(
@@ -130,7 +131,7 @@ fn packetize_h264_nalus(nalus: &[&[u8]], out: &mut Vec<Vec<u8>>) {
         }
         let nal_type = nalu[0] & 0x1F;
         // Bundle consecutive small parameter sets (SPS/PPS/SEI) into STAP-A (type 24)
-        if matches!(nal_type, 6 | 7 | 8) && nalu.len() + 3 <= MAX_RTP_PAYLOAD {
+        if matches!(nal_type, 6..=8) && nalu.len() + 3 <= MAX_RTP_PAYLOAD {
             let mut stap = Vec::with_capacity(MAX_RTP_PAYLOAD.min(256));
             let f_nri = nalu[0] & 0xE0;
             stap.push(f_nri | 24);
@@ -143,7 +144,7 @@ fn packetize_h264_nalus(nalus: &[&[u8]], out: &mut Vec<Vec<u8>>) {
                     continue;
                 }
                 let ct = candidate[0] & 0x1F;
-                if !matches!(ct, 6 | 7 | 8) || stap.len() + 2 + candidate.len() > MAX_RTP_PAYLOAD {
+                if !matches!(ct, 6..=8) || stap.len() + 2 + candidate.len() > MAX_RTP_PAYLOAD {
                     break;
                 }
                 let len = candidate.len() as u16;
@@ -216,7 +217,9 @@ fn packetize_h265_nalus(nalus: &[&[u8]], out: &mut Vec<Vec<u8>>) {
                     continue;
                 }
                 let ct = (candidate[0] >> 1) & 0x3F;
-                if !matches!(ct, 32 | 33 | 34 | 39) || ap.len() + 2 + candidate.len() > MAX_RTP_PAYLOAD {
+                if !matches!(ct, 32 | 33 | 34 | 39)
+                    || ap.len() + 2 + candidate.len() > MAX_RTP_PAYLOAD
+                {
                     break;
                 }
                 let len = candidate.len() as u16;
@@ -272,9 +275,8 @@ mod tests {
     #[test]
     fn split_annex_b_handles_3_and_4_byte_start_codes() {
         let stream = [
-            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f,
-            0, 0, 1, 0x68, 0xce, 0x3c, 0x80,
-            0, 0, 0, 1, 0x65, 0x88, 0x84,
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0, 0, 0, 1, 0x65,
+            0x88, 0x84,
         ];
         let nalus = split_annex_b_nalus(&stream);
         assert_eq!(nalus.len(), 3);
@@ -333,10 +335,36 @@ mod tests {
     #[test]
     fn packetize_h265_ap_and_fu_fragmentation() {
         let mut frame = vec![
-            0, 0, 0, 1, (32 << 1), 0x01, 0x11, 0x22, // VPS
-            0, 0, 0, 1, (33 << 1), 0x01, 0x33, 0x44, // SPS
-            0, 0, 0, 1, (34 << 1), 0x01, 0x55, 0x66, // PPS
-            0, 0, 0, 1, (19 << 1), 0x01, // IDR_W_RADL
+            0,
+            0,
+            0,
+            1,
+            (32 << 1),
+            0x01,
+            0x11,
+            0x22, // VPS
+            0,
+            0,
+            0,
+            1,
+            (33 << 1),
+            0x01,
+            0x33,
+            0x44, // SPS
+            0,
+            0,
+            0,
+            1,
+            (34 << 1),
+            0x01,
+            0x55,
+            0x66, // PPS
+            0,
+            0,
+            0,
+            1,
+            (19 << 1),
+            0x01, // IDR_W_RADL
         ];
         frame.extend(vec![0xCD; 2500]);
 

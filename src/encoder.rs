@@ -6,16 +6,16 @@ use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::{
     ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator,
-    IMFSample, IMFTransform, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFTEnumEx, MFVideoFormat_H264,
-    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, METransformHaveOutput, METransformNeedInput, MF_EVENT_FLAG_NONE,
-    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
-    MF_MT_VIDEO_PRIMARIES, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
-    MFMediaType_Video, MFVideoInterlace_Progressive,
+    IMFSample, IMFTransform, METransformHaveOutput, METransformNeedInput,
+    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Video, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFT_CATEGORY_VIDEO_ENCODER,
+    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NONE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
+    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_PRIMARIES, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
+    MF_TRANSFORM_ASYNC_UNLOCK,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
@@ -31,6 +31,7 @@ pub struct EncodedFrame {
     pub encode_seconds: f64,
 }
 
+// SAFETY: `ptr` is the CoTaskMemAlloc-allocated array of `count` IMFActivate pointers returned by MFTEnumEx.
 unsafe fn free_mft_activates(ptr: *mut Option<IMFActivate>, count: u32) {
     if !ptr.is_null() {
         for i in 0..count as usize {
@@ -80,6 +81,7 @@ pub struct MfGpuAsyncEncoder {
     frame_index: u64,
 }
 
+// SAFETY: MfGpuAsyncEncoder owns its IMFTransform/ICodecAPI COM objects and is only driven on the video thread.
 unsafe impl Send for MfGpuAsyncEncoder {}
 
 impl MfGpuAsyncEncoder {
@@ -272,6 +274,7 @@ impl MfGpuAsyncEncoder {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn configure_mft(
         mft: &IMFTransform,
         subtype: windows::core::GUID,
@@ -286,9 +289,15 @@ impl MfGpuAsyncEncoder {
             Self::apply_codec_api_init(&api, vendor_id, codec, fps, rate);
         }
         let out_type = MFCreateMediaType().map_err(|e| format!("out type: {e}"))?;
-        out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| format!("{e}"))?;
-        out_type.SetGUID(&MF_MT_SUBTYPE, &subtype).map_err(|e| format!("{e}"))?;
-        out_type.SetUINT32(&MF_MT_AVG_BITRATE, rate).map_err(|e| format!("{e}"))?;
+        out_type
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(|e| format!("{e}"))?;
+        out_type
+            .SetGUID(&MF_MT_SUBTYPE, &subtype)
+            .map_err(|e| format!("{e}"))?;
+        out_type
+            .SetUINT32(&MF_MT_AVG_BITRATE, rate)
+            .map_err(|e| format!("{e}"))?;
         out_type
             .SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | (h as u64))
             .map_err(|e| format!("{e}"))?;
@@ -307,8 +316,12 @@ impl MfGpuAsyncEncoder {
             .map_err(|e| format!("SetOutputType: {e}"))?;
 
         let in_type = MFCreateMediaType().map_err(|e| format!("in type: {e}"))?;
-        in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| format!("{e}"))?;
-        in_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(|e| format!("{e}"))?;
+        in_type
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(|e| format!("{e}"))?;
+        in_type
+            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+            .map_err(|e| format!("{e}"))?;
         in_type
             .SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | (h as u64))
             .map_err(|e| format!("{e}"))?;
@@ -429,7 +442,9 @@ impl MfGpuAsyncEncoder {
             let buf: IMFMediaBuffer =
                 MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, nv12_tex, 0, false)
                     .map_err(|e| format!("MFCreateDXGISurfaceBuffer: {e}"))?;
-            sample.AddBuffer(&buf).map_err(|e| format!("AddBuffer: {e}"))?;
+            sample
+                .AddBuffer(&buf)
+                .map_err(|e| format!("AddBuffer: {e}"))?;
 
             let dur_100ns = 10_000_000i64 / self.fps.max(1) as i64;
             let pts_100ns = (self.frame_index as i64) * dur_100ns;
@@ -843,11 +858,17 @@ mod tests {
     fn openh264_encodes_valid_keyframe_and_resizes() {
         let mut enc = OpenH264Backend::new(320, 180, 60, 2_000_000).expect("openh264 init");
         let f0 = synthetic_bgra_frame(320, 180, 0);
-        let out0 = enc.encode_bgra(&f0, 320, 180, true).expect("encode 0").expect("frame 0");
+        let out0 = enc
+            .encode_bgra(&f0, 320, 180, true)
+            .expect("encode 0")
+            .expect("frame 0");
         assert!(is_keyframe(VideoCodec::H264, &out0.data));
 
         let f1 = synthetic_bgra_frame(480, 270, 1);
-        let out1 = enc.encode_bgra(&f1, 480, 270, false).expect("encode resize").expect("frame 1");
+        let out1 = enc
+            .encode_bgra(&f1, 480, 270, false)
+            .expect("encode resize")
+            .expect("frame 1");
         assert!(!out1.data.is_empty());
         assert_eq!(enc.dimensions(), (480, 270));
     }
@@ -863,7 +884,10 @@ mod tests {
         let mut high_bytes = 0usize;
         for i in 0..15u32 {
             let bgra = synthetic_bgra_frame(320, 180, i);
-            if let Some(pkt) = enc.encode_bgra(&bgra, 320, 180, i == 0).expect("encode high") {
+            if let Some(pkt) = enc
+                .encode_bgra(&bgra, 320, 180, i == 0)
+                .expect("encode high")
+            {
                 if i >= 5 {
                     high_bytes += pkt.data.len();
                 }

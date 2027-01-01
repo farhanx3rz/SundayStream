@@ -3,16 +3,14 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
     ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_STREAM,
     D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
     D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
-};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
 
 const POOL_SIZE: usize = 4;
 
@@ -33,6 +31,7 @@ pub struct GpuNv12Converter {
     cached_iv: Option<ID3D11VideoProcessorInputView>,
 }
 
+// SAFETY: GpuNv12Converter owns its D3D11VideoProcessor COM objects and is used on the single video thread.
 unsafe impl Send for GpuNv12Converter {}
 
 impl GpuNv12Converter {
@@ -109,15 +108,15 @@ impl GpuNv12Converter {
     }
 
     unsafe fn configure_colorspace(&self) {
-        let mut in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE::default();
         // Bit 2 = YCbCr_Matrix (1 = BT.709), Bit 1 = RGB_Range (0 = full 0..255)
-        in_cs._bitfield = 1 << 2;
+        let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 1 << 2 };
         self.video_ctx
             .VideoProcessorSetStreamColorSpace(&self.processor, 0, &in_cs);
 
-        let mut out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE::default();
         // Bit 2 = BT.709, Bits 4..5 = Nominal_Range (1 = 16..235 studio range)
-        out_cs._bitfield = (1 << 2) | (1 << 4);
+        let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+            _bitfield: (1 << 2) | (1 << 4),
+        };
         self.video_ctx
             .VideoProcessorSetOutputColorSpace(&self.processor, &out_cs);
     }
@@ -173,7 +172,11 @@ impl GpuNv12Converter {
         dst_h: u32,
     ) -> Result<ID3D11Texture2D, String> {
         unsafe {
-            if src_w != self.src_w || src_h != self.src_h || dst_w != self.dst_w || dst_h != self.dst_h {
+            if src_w != self.src_w
+                || src_h != self.src_h
+                || dst_w != self.dst_w
+                || dst_h != self.dst_h
+            {
                 self.enumerator =
                     Self::create_enum(&self.video_device, src_w, src_h, dst_w, dst_h)?;
                 self.processor = self
@@ -201,7 +204,12 @@ impl GpuNv12Converter {
                 };
                 let mut iv = None;
                 self.video_device
-                    .CreateVideoProcessorInputView(src_tex, &self.enumerator, &iv_desc, Some(&mut iv))
+                    .CreateVideoProcessorInputView(
+                        src_tex,
+                        &self.enumerator,
+                        &iv_desc,
+                        Some(&mut iv),
+                    )
                     .map_err(|e| format!("CreateVideoProcessorInputView: {e}"))?;
                 self.cached_src = Some(src_tex.clone());
                 self.cached_iv = iv;
@@ -219,12 +227,23 @@ impl GpuNv12Converter {
                 right: dst_w as i32,
                 bottom: dst_h as i32,
             };
-            self.video_ctx
-                .VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&src_rect));
-            self.video_ctx
-                .VideoProcessorSetStreamDestRect(&self.processor, 0, true, Some(&dst_rect));
-            self.video_ctx
-                .VideoProcessorSetOutputTargetRect(&self.processor, true, Some(&dst_rect));
+            self.video_ctx.VideoProcessorSetStreamSourceRect(
+                &self.processor,
+                0,
+                true,
+                Some(&src_rect),
+            );
+            self.video_ctx.VideoProcessorSetStreamDestRect(
+                &self.processor,
+                0,
+                true,
+                Some(&dst_rect),
+            );
+            self.video_ctx.VideoProcessorSetOutputTargetRect(
+                &self.processor,
+                true,
+                Some(&dst_rect),
+            );
 
             let idx = self.ring_idx;
             self.ring_idx = (self.ring_idx + 1) % POOL_SIZE;
@@ -236,12 +255,9 @@ impl GpuNv12Converter {
                 ..Default::default()
             }];
 
-            let res = self.video_ctx.VideoProcessorBlt(
-                &self.processor,
-                &self.pool_ov[idx],
-                0,
-                &stream,
-            );
+            let res =
+                self.video_ctx
+                    .VideoProcessorBlt(&self.processor, &self.pool_ov[idx], 0, &stream);
             // Release ManuallyDrop input view reference
             let mut stream_mut = stream;
             let _ = std::mem::ManuallyDrop::take(&mut stream_mut[0].pInputSurface);

@@ -1,11 +1,13 @@
+use std::time::{Duration, Instant};
+
 use windows::core::Interface;
 use windows::Win32::Foundation::{HMODULE, POINT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
@@ -48,6 +50,8 @@ struct DxgiCapture {
     copy_h: u32,
 }
 
+// SAFETY: DxgiCapture owns thread-safe D3D11/DXGI COM pointers (ID3D10Multithread enabled)
+// and is only accessed from the single video capture thread.
 unsafe impl Send for DxgiCapture {}
 
 struct GdiCapture {
@@ -59,6 +63,7 @@ struct GdiCapture {
     height: i32,
 }
 
+// SAFETY: GdiCapture owns an HBITMAP/HDC pair created for the capture thread and freed on Drop.
 unsafe impl Send for GdiCapture {}
 
 impl Drop for GdiCapture {
@@ -83,6 +88,7 @@ pub struct DesktopCapturer {
     dxgi: Option<DxgiCapture>,
     gdi: Option<GdiCapture>,
     dxgi_failures: u32,
+    last_dxgi_retry: Option<Instant>,
 }
 
 impl DesktopCapturer {
@@ -93,11 +99,16 @@ impl DesktopCapturer {
             dxgi: None,
             gdi: None,
             dxgi_failures: 0,
+            last_dxgi_retry: None,
         };
         if let Ok(dxgi) = Self::init_dxgi(display.hmonitor) {
             cap.dxgi = Some(dxgi);
         } else {
-            cap.gdi = Some(Self::init_gdi(display.bounds.width(), display.bounds.height())?);
+            cap.last_dxgi_retry = Some(Instant::now());
+            cap.gdi = Some(Self::init_gdi(
+                display.bounds.width(),
+                display.bounds.height(),
+            )?);
         }
         Ok(cap)
     }
@@ -108,10 +119,15 @@ impl DesktopCapturer {
         self.dxgi = None;
         self.gdi = None;
         self.dxgi_failures = 0;
+        self.last_dxgi_retry = None;
         if let Ok(dxgi) = Self::init_dxgi(display.hmonitor) {
             self.dxgi = Some(dxgi);
         } else {
-            self.gdi = Some(Self::init_gdi(display.bounds.width(), display.bounds.height())?);
+            self.last_dxgi_retry = Some(Instant::now());
+            self.gdi = Some(Self::init_gdi(
+                display.bounds.width(),
+                display.bounds.height(),
+            )?);
         }
         Ok(())
     }
@@ -144,7 +160,11 @@ impl DesktopCapturer {
         })
     }
 
-    pub fn capture_gdi_seed(&mut self, show_cursor: bool, out_bgra: &mut Vec<u8>) -> Result<(i32, i32), String> {
+    pub fn capture_gdi_seed(
+        &mut self,
+        show_cursor: bool,
+        out_bgra: &mut Vec<u8>,
+    ) -> Result<(i32, i32), String> {
         match self.capture_gdi(show_cursor, out_bgra)? {
             CaptureOutcome::CpuFrame { width, height } => Ok((width, height)),
             _ => Err("GDI seed failed".into()),
@@ -157,6 +177,18 @@ impl DesktopCapturer {
         show_cursor: bool,
         out_bgra: &mut Vec<u8>,
     ) -> Result<CaptureOutcome, String> {
+        // Periodically attempt to recover DXGI Desktop Duplication after falling back to GDI.
+        if self.dxgi.is_none()
+            && self
+                .last_dxgi_retry
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+        {
+            self.last_dxgi_retry = Some(Instant::now());
+            if let Ok(dxgi) = Self::init_dxgi(self.hmonitor) {
+                self.dxgi = Some(dxgi);
+                self.dxgi_failures = 0;
+            }
+        }
         if self.dxgi.is_some() {
             match self.capture_dxgi(timeout_ms) {
                 Ok(outcome) => {
@@ -175,12 +207,14 @@ impl DesktopCapturer {
                         }
                     }
                     self.dxgi = None;
+                    self.last_dxgi_retry = Some(Instant::now());
                     if self.gdi.is_none() {
                         self.gdi = Some(Self::init_gdi(self.bounds.width(), self.bounds.height())?);
                     }
                 }
                 Err(DxgiErr::Fatal(e)) => {
                     self.dxgi = None;
+                    self.last_dxgi_retry = Some(Instant::now());
                     if self.gdi.is_none() {
                         let g = Self::init_gdi(self.bounds.width(), self.bounds.height())
                             .map_err(|ge| format!("{e}; GDI fallback failed: {ge}"))?;
@@ -257,8 +291,9 @@ impl DesktopCapturer {
             let output = adapter
                 .EnumOutputs(0)
                 .map_err(|e| format!("EnumOutputs(0): {e}"))?;
-            let output1: IDXGIOutput1 =
-                output.cast().map_err(|e| format!("cast IDXGIOutput1: {e}"))?;
+            let output1: IDXGIOutput1 = output
+                .cast()
+                .map_err(|e| format!("cast IDXGIOutput1: {e}"))?;
             let adapter_unk: windows::Win32::Graphics::Dxgi::IDXGIAdapter =
                 adapter.cast().map_err(|e| format!("cast adapter: {e}"))?;
             let mut device: Option<ID3D11Device> = None;
@@ -300,7 +335,10 @@ impl DesktopCapturer {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
-            match dx.duplication.AcquireNextFrame(timeout_ms, &mut info, &mut resource) {
+            match dx
+                .duplication
+                .AcquireNextFrame(timeout_ms, &mut info, &mut resource)
+            {
                 Ok(()) => {}
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     return Ok(CaptureOutcome::Unchanged);
@@ -320,7 +358,10 @@ impl DesktopCapturer {
                     let _ = dx.duplication.ReleaseFrame();
                     let mut next_info = DXGI_OUTDUPL_FRAME_INFO::default();
                     let mut next_res: Option<IDXGIResource> = None;
-                    match dx.duplication.AcquireNextFrame(0, &mut next_info, &mut next_res) {
+                    match dx
+                        .duplication
+                        .AcquireNextFrame(0, &mut next_info, &mut next_res)
+                    {
                         Ok(()) => {
                             latest_res = next_res;
                             if next_info.AccumulatedFrames <= 1 {
@@ -401,23 +442,26 @@ impl DesktopCapturer {
                 ReleaseDC(None, screen_dc);
                 return Err("CreateCompatibleDC failed".into());
             }
-            let mut bmi = BITMAPINFO::default();
-            bmi.bmiHeader = BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let bitmap = CreateDIBSection(Some(screen_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-                .map_err(|e| {
-                    let _ = DeleteDC(mem_dc);
-                    ReleaseDC(None, screen_dc);
-                    format!("CreateDIBSection: {e}")
-                })?;
+            let bitmap =
+                CreateDIBSection(Some(screen_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                    .map_err(|e| {
+                        let _ = DeleteDC(mem_dc);
+                        ReleaseDC(None, screen_dc);
+                        format!("CreateDIBSection: {e}")
+                    })?;
             ReleaseDC(None, screen_dc);
             if bits.is_null() {
                 let _ = DeleteObject(bitmap.into());
@@ -446,7 +490,7 @@ impl DesktopCapturer {
         let need_reinit = self
             .gdi
             .as_ref()
-            .map_or(true, |g| g.width != w || g.height != h);
+            .is_none_or(|g| g.width != w || g.height != h);
         if need_reinit {
             self.gdi = Some(Self::init_gdi(w, h)?);
         }
@@ -479,7 +523,8 @@ impl DesktopCapturer {
                     if GetIconInfo(ci.hCursor.into(), &mut ii).is_ok() {
                         let x = ci.ptScreenPos.x - self.bounds.left - ii.xHotspot as i32;
                         let y = ci.ptScreenPos.y - self.bounds.top - ii.yHotspot as i32;
-                        let _ = DrawIconEx(g.mem_dc, x, y, ci.hCursor.into(), 0, 0, 0, None, DI_NORMAL);
+                        let _ =
+                            DrawIconEx(g.mem_dc, x, y, ci.hCursor.into(), 0, 0, 0, None, DI_NORMAL);
                         if !ii.hbmMask.is_invalid() {
                             let _ = DeleteObject(ii.hbmMask.into());
                         }
@@ -494,7 +539,10 @@ impl DesktopCapturer {
             out_bgra.resize(total, 0);
             std::ptr::copy_nonoverlapping(g.bits, out_bgra.as_mut_ptr(), total);
         }
-        Ok(CaptureOutcome::CpuFrame { width: w, height: h })
+        Ok(CaptureOutcome::CpuFrame {
+            width: w,
+            height: h,
+        })
     }
 }
 
@@ -503,14 +551,7 @@ enum DxgiErr {
     Fatal(String),
 }
 
-pub fn scale_bgra_even(
-    src: &[u8],
-    sw: i32,
-    sh: i32,
-    tw: i32,
-    th: i32,
-    out: &mut Vec<u8>,
-) {
+pub fn scale_bgra_even(src: &[u8], sw: i32, sh: i32, tw: i32, th: i32, out: &mut Vec<u8>) {
     let tw = (tw & !1).max(2);
     let th = (th & !1).max(2);
     if sw == tw && sh == th {
