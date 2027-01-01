@@ -1,5 +1,5 @@
 {
-  "commit": "18521fb",
+  "commit": "a93c080",
   "gpu": "AMD Radeon RX 9060 XT",
   "windowsVersion": "Windows-11-10.0.26300-SP0 (10.0.26300)",
   "networkType": "same_machine_loopback_with_stun_gathering",
@@ -8,8 +8,8 @@
   "legacyGather": false,
   "trickleIce": true,
   "runs": 10,
-  "hostColdStartMs": 31.7,
-  "browserLaunchMs": 199.3,
+  "hostColdStartMs": 24.7,
+  "browserLaunchMs": 167.4,
   "summaryMs": {
     "button_press_ms": {
       "median": 0.0,
@@ -18,70 +18,70 @@
       "max": 0.0
     },
     "host_process_ready_ms": {
-      "median": 5.6,
-      "p95": 7.8,
-      "min": 4.4,
-      "max": 7.8
+      "median": 4.3,
+      "p95": 4.9,
+      "min": 2.8,
+      "max": 4.9
     },
     "offer_sent_ms": {
-      "median": 91.1,
-      "p95": 1209.8,
-      "min": 81.2,
-      "max": 1209.8
+      "median": 85.2,
+      "p95": 790.8,
+      "min": 78.8,
+      "max": 790.8
     },
     "offer_received_ms": {
-      "median": 94.0,
-      "p95": 1213.0,
-      "min": 83.0,
-      "max": 1213.0
+      "median": 87.5,
+      "p95": 793.0,
+      "min": 80.0,
+      "max": 793.0
     },
     "answer_created_ms": {
-      "median": 163.0,
-      "p95": 1412.0,
-      "min": 151.0,
-      "max": 1412.0
+      "median": 133.5,
+      "p95": 877.0,
+      "min": 126.0,
+      "max": 877.0
     },
     "answer_applied_ms": {
-      "median": 171.1,
-      "p95": 1420.7,
-      "min": 156.7,
-      "max": 1420.7
+      "median": 138.1,
+      "p95": 882.6,
+      "min": 130.3,
+      "max": 882.6
     },
     "ice_connected_ms": {
-      "median": 174.2,
-      "p95": 1420.7,
-      "min": 158.0,
-      "max": 1420.7
+      "median": 139.2,
+      "p95": 883.6,
+      "min": 131.5,
+      "max": 883.6
     },
     "dtls_connected_ms": {
-      "median": 174.9,
-      "p95": 1421.9,
-      "min": 159.2,
-      "max": 1421.9
+      "median": 140.3,
+      "p95": 884.3,
+      "min": 132.1,
+      "max": 884.3
     },
     "first_frame_encoded_ms": {
-      "median": 359.5,
-      "p95": 1525.0,
-      "min": 331.0,
-      "max": 1525.0
+      "median": 293.5,
+      "p95": 1053.0,
+      "min": 286.0,
+      "max": 1053.0
     },
     "first_rtp_sent_ms": {
-      "median": 359.5,
-      "p95": 1526.0,
-      "min": 332.0,
-      "max": 1526.0
+      "median": 294.0,
+      "p95": 1053.0,
+      "min": 286.0,
+      "max": 1053.0
     },
     "first_frame_decoded_ms": {
-      "median": 365.4,
-      "p95": 1537.4,
-      "min": 336.0,
-      "max": 1537.4
+      "median": 297.4,
+      "p95": 1074.1,
+      "min": 290.3,
+      "max": 1074.1
     },
     "first_frame_shown_ms": {
-      "median": 365.4,
-      "p95": 1537.4,
-      "min": 336.0,
-      "max": 1537.4
+      "median": 297.4,
+      "p95": 1078.0,
+      "min": 290.3,
+      "max": 1078.0
     }
   },
   "candidatePairs": [
@@ -96,23 +96,19 @@
       "protocol": "udp"
     },
     {
-      "localType": "prflx",
-      "remoteType": "host",
+      "localType": "host",
+      "remoteType": "srflx",
       "protocol": "udp"
     },
     {
       "localType": "host",
-      "remoteType": "host",
+      "remoteType": "srflx",
       "protocol": "udp"
     },
+    null,
     {
-      "localType": "prflx",
-      "remoteType": "host",
-      "protocol": "udp"
-    },
-    {
-      "localType": "prflx",
-      "remoteType": "host",
+      "localType": "host",
+      "remoteType": "srflx",
       "protocol": "udp"
     },
     {
@@ -139,8 +135,58 @@
   "runsDetail": [
     {
       "run": 1,
-      "traceId": "p2-1-fdfb61c9",
-      "sessionId": "c9daf39f-bc95-42d4-b9d0-7136a8f68a5f",
+      "traceId": "p2-1-cdd978e2",
+      "sessionId": "8b853bf6-f72d-42e2-81a8-c392a248e768",
+      "encoder": "h264_mf_hardware",
+      "candidatePair": {
+        "localType": "host",
+        "remoteType": "srflx",
+        "protocol": "udp"
+      },
+      "marks": {
+        "button_press_ms": 0,
+        "host_process_ready_ms": 2.8,
+        "offer_sent_ms": 790.8,
+        "answer_applied_ms": 882.6,
+        "ice_connected_ms": 883.6,
+        "dtls_connected_ms": 884.3,
+        "first_frame_decoded_ms": 1074.1,
+        "first_frame_shown_ms": 1078,
+        "offer_received_ms": 793.0,
+        "answer_created_ms": 877.0,
+        "first_frame_encoded_ms": 1053.0,
+        "first_rtp_sent_ms": 1053.0
+      }
+    },
+    {
+      "run": 2,
+      "traceId": "p2-2-ac001f39",
+      "sessionId": "a55885c3-55ea-43b8-9435-4d248d394fd2",
+      "encoder": "h264_mf_hardware",
+      "candidatePair": {
+        "localType": "host",
+        "remoteType": "srflx",
+        "protocol": "udp"
+      },
+      "marks": {
+        "button_press_ms": 0,
+        "host_process_ready_ms": 4.1,
+        "offer_sent_ms": 81.8,
+        "answer_applied_ms": 134,
+        "ice_connected_ms": 135.1,
+        "dtls_connected_ms": 136,
+        "first_frame_shown_ms": 291,
+        "first_frame_decoded_ms": 291,
+        "offer_received_ms": 84.0,
+        "answer_created_ms": 130.0,
+        "first_frame_encoded_ms": 288.0,
+        "first_rtp_sent_ms": 288.0
+      }
+    },
+    {
+      "run": 3,
+      "traceId": "p2-3-f1260500",
+      "sessionId": "647c6ef2-2730-4efb-bdd1-4815e62d7e10",
       "encoder": "h264_mf_hardware",
       "candidatePair": {
         "localType": "host",
@@ -150,147 +196,93 @@
       "marks": {
         "button_press_ms": 0,
         "host_process_ready_ms": 4.4,
-        "offer_sent_ms": 1209.8,
-        "ice_connected_ms": 1420.7,
-        "answer_applied_ms": 1420.7,
-        "dtls_connected_ms": 1421.9,
-        "first_frame_shown_ms": 1537.4,
-        "first_frame_decoded_ms": 1537.4,
-        "offer_received_ms": 1213.0,
-        "answer_created_ms": 1412.0,
-        "first_frame_encoded_ms": 1525.0,
-        "first_rtp_sent_ms": 1526.0
-      }
-    },
-    {
-      "run": 2,
-      "traceId": "p2-2-113487ab",
-      "sessionId": "ce9d1875-1252-4434-ac74-2f3bb95b97f6",
-      "encoder": "h264_mf_hardware",
-      "candidatePair": {
-        "localType": "host",
-        "remoteType": "srflx",
-        "protocol": "udp"
-      },
-      "marks": {
-        "button_press_ms": 0,
-        "host_process_ready_ms": 5.8,
-        "offer_sent_ms": 98.2,
-        "answer_applied_ms": 177,
-        "ice_connected_ms": 178.2,
-        "dtls_connected_ms": 179,
-        "first_frame_shown_ms": 373.7,
-        "first_frame_decoded_ms": 373.7,
-        "offer_received_ms": 101.0,
-        "answer_created_ms": 172.0,
-        "first_frame_encoded_ms": 368.0,
-        "first_rtp_sent_ms": 368.0
-      }
-    },
-    {
-      "run": 3,
-      "traceId": "p2-3-ccd44f37",
-      "sessionId": "535c1556-5fde-41ef-89ec-a912807505d5",
-      "encoder": "h264_mf_hardware",
-      "candidatePair": {
-        "localType": "prflx",
-        "remoteType": "host",
-        "protocol": "udp"
-      },
-      "marks": {
-        "button_press_ms": 0,
-        "host_process_ready_ms": 5,
-        "offer_sent_ms": 91.8,
-        "ice_connected_ms": 179.1,
-        "answer_applied_ms": 179.1,
-        "dtls_connected_ms": 179.6,
-        "first_frame_shown_ms": 366.3,
-        "first_frame_decoded_ms": 366.3,
-        "offer_received_ms": 95.0,
-        "answer_created_ms": 167.0,
-        "first_frame_encoded_ms": 360.0,
-        "first_rtp_sent_ms": 360.0
+        "offer_sent_ms": 94.8,
+        "answer_applied_ms": 146.3,
+        "ice_connected_ms": 147.6,
+        "dtls_connected_ms": 148.5,
+        "first_frame_shown_ms": 316.8,
+        "first_frame_decoded_ms": 316.8,
+        "offer_received_ms": 96.0,
+        "answer_created_ms": 142.0,
+        "first_frame_encoded_ms": 312.0,
+        "first_rtp_sent_ms": 313.0
       }
     },
     {
       "run": 4,
-      "traceId": "p2-4-e39fdf8e",
-      "sessionId": "6d9b7cc4-9880-4ae7-aad4-7afc3a8785b8",
+      "traceId": "p2-4-0c437c73",
+      "sessionId": "cf7918d1-16e4-4477-85cb-da9306201b9c",
       "encoder": "h264_mf_hardware",
       "candidatePair": {
         "localType": "host",
-        "remoteType": "host",
+        "remoteType": "srflx",
         "protocol": "udp"
       },
       "marks": {
         "button_press_ms": 0,
-        "host_process_ready_ms": 5.4,
-        "offer_sent_ms": 90.4,
-        "answer_applied_ms": 169.2,
-        "ice_connected_ms": 178.4,
-        "dtls_connected_ms": 178.5,
-        "first_frame_shown_ms": 364.5,
-        "first_frame_decoded_ms": 364.5,
-        "offer_received_ms": 93.0,
-        "answer_created_ms": 163.0,
-        "first_frame_encoded_ms": 359.0,
-        "first_rtp_sent_ms": 359.0
+        "host_process_ready_ms": 4.3,
+        "offer_sent_ms": 78.8,
+        "answer_applied_ms": 130.9,
+        "ice_connected_ms": 131.7,
+        "dtls_connected_ms": 133,
+        "first_frame_shown_ms": 290.3,
+        "first_frame_decoded_ms": 290.3,
+        "offer_received_ms": 80.0,
+        "answer_created_ms": 127.0,
+        "first_frame_encoded_ms": 286.0,
+        "first_rtp_sent_ms": 286.0
       }
     },
     {
       "run": 5,
-      "traceId": "p2-5-c11aed53",
-      "sessionId": "80d081b4-6dc2-4886-a0b9-069e6d89d4bf",
+      "traceId": "p2-5-ce3b6aa1",
+      "sessionId": "cfb1ea16-08f3-426e-a3ea-4db26def67db",
       "encoder": "h264_mf_hardware",
-      "candidatePair": {
-        "localType": "prflx",
-        "remoteType": "host",
-        "protocol": "udp"
-      },
+      "candidatePair": null,
       "marks": {
         "button_press_ms": 0,
-        "host_process_ready_ms": 5.2,
-        "offer_sent_ms": 90.3,
-        "ice_connected_ms": 173.7,
-        "answer_applied_ms": 173.7,
-        "dtls_connected_ms": 174.4,
-        "first_frame_shown_ms": 375.2,
-        "first_frame_decoded_ms": 375.2,
-        "offer_received_ms": 93.0,
-        "answer_created_ms": 163.0,
-        "first_frame_encoded_ms": 368.0,
-        "first_rtp_sent_ms": 369.0
+        "host_process_ready_ms": 4.4,
+        "offer_sent_ms": 83.5,
+        "answer_applied_ms": 135.7,
+        "ice_connected_ms": 136.8,
+        "dtls_connected_ms": 138.1,
+        "first_frame_shown_ms": 293.8,
+        "first_frame_decoded_ms": 293.8,
+        "offer_received_ms": 86.0,
+        "answer_created_ms": 131.0,
+        "first_frame_encoded_ms": 290.0,
+        "first_rtp_sent_ms": 290.0
       }
     },
     {
       "run": 6,
-      "traceId": "p2-6-c2b7be7a",
-      "sessionId": "502ebe55-d254-4ad7-88ab-7498fe9dc43e",
+      "traceId": "p2-6-3f2d181b",
+      "sessionId": "1148d5d9-9fa5-42fd-b93b-a14121f91b04",
       "encoder": "h264_mf_hardware",
       "candidatePair": {
-        "localType": "prflx",
-        "remoteType": "host",
+        "localType": "host",
+        "remoteType": "srflx",
         "protocol": "udp"
       },
       "marks": {
         "button_press_ms": 0,
-        "host_process_ready_ms": 5.9,
-        "offer_sent_ms": 92.4,
-        "answer_applied_ms": 167.7,
-        "ice_connected_ms": 169,
-        "dtls_connected_ms": 169.9,
-        "first_frame_shown_ms": 370.3,
-        "first_frame_decoded_ms": 370.3,
-        "offer_received_ms": 95.0,
-        "answer_created_ms": 162.0,
-        "first_frame_encoded_ms": 364.0,
-        "first_rtp_sent_ms": 364.0
+        "host_process_ready_ms": 4.1,
+        "offer_sent_ms": 90.5,
+        "answer_applied_ms": 145.4,
+        "ice_connected_ms": 146.2,
+        "dtls_connected_ms": 146.4,
+        "first_frame_shown_ms": 304.7,
+        "first_frame_decoded_ms": 304.7,
+        "offer_received_ms": 92.0,
+        "answer_created_ms": 138.0,
+        "first_frame_encoded_ms": 300.0,
+        "first_rtp_sent_ms": 300.0
       }
     },
     {
       "run": 7,
-      "traceId": "p2-7-b6632537",
-      "sessionId": "03d4a89c-7550-44ba-8e56-c80a79a85c8b",
+      "traceId": "p2-7-d8069e71",
+      "sessionId": "f286f2a1-03ce-42f8-85f1-500232c97dfa",
       "encoder": "h264_mf_hardware",
       "candidatePair": {
         "localType": "host",
@@ -299,23 +291,23 @@
       },
       "marks": {
         "button_press_ms": 0,
-        "host_process_ready_ms": 5.8,
-        "offer_sent_ms": 87.8,
-        "answer_applied_ms": 170.1,
-        "ice_connected_ms": 174.7,
-        "dtls_connected_ms": 175.5,
-        "first_frame_shown_ms": 336,
-        "first_frame_decoded_ms": 336,
+        "host_process_ready_ms": 3.9,
+        "offer_sent_ms": 88.2,
+        "answer_applied_ms": 140.4,
+        "ice_connected_ms": 141.5,
+        "dtls_connected_ms": 142.9,
+        "first_frame_shown_ms": 298.5,
+        "first_frame_decoded_ms": 298.5,
         "offer_received_ms": 91.0,
-        "answer_created_ms": 161.0,
-        "first_frame_encoded_ms": 331.0,
-        "first_rtp_sent_ms": 332.0
+        "answer_created_ms": 136.0,
+        "first_frame_encoded_ms": 295.0,
+        "first_rtp_sent_ms": 295.0
       }
     },
     {
       "run": 8,
-      "traceId": "p2-8-8de4f9c0",
-      "sessionId": "ff4237bb-8d82-429f-8453-9c65e57eac76",
+      "traceId": "p2-8-9022c6f6",
+      "sessionId": "26d66c2d-094e-4169-b756-74a6fef22841",
       "encoder": "h264_mf_hardware",
       "candidatePair": {
         "localType": "host",
@@ -324,23 +316,23 @@
       },
       "marks": {
         "button_press_ms": 0,
-        "host_process_ready_ms": 5.8,
-        "offer_sent_ms": 81.2,
-        "answer_applied_ms": 156.7,
-        "ice_connected_ms": 158,
-        "dtls_connected_ms": 159.2,
-        "first_frame_shown_ms": 346,
-        "first_frame_decoded_ms": 346,
-        "offer_received_ms": 83.0,
-        "answer_created_ms": 151.0,
-        "first_frame_encoded_ms": 337.0,
-        "first_rtp_sent_ms": 337.0
+        "host_process_ready_ms": 4.5,
+        "offer_sent_ms": 78.9,
+        "answer_applied_ms": 130.3,
+        "ice_connected_ms": 131.5,
+        "dtls_connected_ms": 132.1,
+        "first_frame_shown_ms": 291.9,
+        "first_frame_decoded_ms": 291.9,
+        "offer_received_ms": 81.0,
+        "answer_created_ms": 126.0,
+        "first_frame_encoded_ms": 287.0,
+        "first_rtp_sent_ms": 287.0
       }
     },
     {
       "run": 9,
-      "traceId": "p2-9-596d271f",
-      "sessionId": "dd5903e8-2b70-4b2d-956d-f819a5b2dd66",
+      "traceId": "p2-9-d818fad7",
+      "sessionId": "a56fbd91-7fcd-44e3-b023-ed351dd04aad",
       "encoder": "h264_mf_hardware",
       "candidatePair": {
         "localType": "host",
@@ -349,23 +341,23 @@
       },
       "marks": {
         "button_press_ms": 0,
-        "host_process_ready_ms": 7.8,
-        "offer_sent_ms": 88.2,
-        "answer_applied_ms": 164.4,
-        "ice_connected_ms": 165.6,
-        "dtls_connected_ms": 166.2,
-        "first_frame_shown_ms": 340.7,
-        "first_frame_decoded_ms": 340.7,
-        "offer_received_ms": 91.0,
-        "answer_created_ms": 159.0,
-        "first_frame_encoded_ms": 333.0,
-        "first_rtp_sent_ms": 333.0
+        "host_process_ready_ms": 4.4,
+        "offer_sent_ms": 81.4,
+        "answer_applied_ms": 133,
+        "ice_connected_ms": 134.2,
+        "dtls_connected_ms": 134.6,
+        "first_frame_shown_ms": 301.2,
+        "first_frame_decoded_ms": 301.2,
+        "offer_received_ms": 83.0,
+        "answer_created_ms": 129.0,
+        "first_frame_encoded_ms": 297.0,
+        "first_rtp_sent_ms": 297.0
       }
     },
     {
       "run": 10,
-      "traceId": "p2-10-0e9ed8df",
-      "sessionId": "a4df8868-20d8-4049-973a-56b8046ba5e2",
+      "traceId": "p2-10-34424897",
+      "sessionId": "e841d3e2-a383-458b-ba78-24785dd273f6",
       "encoder": "h264_mf_hardware",
       "candidatePair": {
         "localType": "host",
@@ -374,17 +366,17 @@
       },
       "marks": {
         "button_press_ms": 0,
-        "host_process_ready_ms": 5.3,
-        "offer_sent_ms": 93.1,
-        "answer_applied_ms": 172.1,
-        "ice_connected_ms": 173.3,
-        "dtls_connected_ms": 173.6,
-        "first_frame_shown_ms": 339.4,
-        "first_frame_decoded_ms": 339.4,
-        "offer_received_ms": 97.0,
-        "answer_created_ms": 167.0,
-        "first_frame_encoded_ms": 334.0,
-        "first_rtp_sent_ms": 335.0
+        "host_process_ready_ms": 4.9,
+        "offer_sent_ms": 86.9,
+        "answer_applied_ms": 141.2,
+        "ice_connected_ms": 142.2,
+        "dtls_connected_ms": 142.6,
+        "first_frame_shown_ms": 296.2,
+        "first_frame_decoded_ms": 296.2,
+        "offer_received_ms": 89.0,
+        "answer_created_ms": 136.0,
+        "first_frame_encoded_ms": 292.0,
+        "first_rtp_sent_ms": 293.0
       }
     }
   ]

@@ -25,7 +25,7 @@ Animated illustration of remote control over WebRTC + Win32 `SendInput`, not a s
 </div>
 
 ### Live View Connect & Stream Illustration (Measured Same-Machine Loopback Numbers)
-Animated illustration populated with measured 10-run loopback medians (`43 ms` answer, `48 ms` DTLS, `229 ms` first frame) and 10-second `1280×720` stream stats (`59 FPS`, `14.8 Mbps`, `4.5 ms` host encode, `0` dropped frames) from [`bench/results/connect_bench_loopback.json`](bench/results/connect_bench_loopback.json) and [`bench/results/live_demo_stream.json`](bench/results/live_demo_stream.json) — not a screen recording and not measured over the internet:
+Animated illustration populated with measured loopback numbers from [`bench/results/connect_bench_loopback.json`](bench/results/connect_bench_loopback.json) and [`bench/results/live_demo_stream.json`](bench/results/live_demo_stream.json) — not a screen recording and not measured over the internet:
 
 <div align="center">
   <img src="assets/live-demo.gif?v=p5" alt="Illustration of Live View connect and 1280x720 stream with measured single-machine loopback numbers (not a screen recording)" width="860" />
@@ -73,43 +73,44 @@ flowchart LR
 
 ## Reproducible Benchmarks
 
-> **Single-Machine Loopback Caveat:** All measurements below were collected on **one Windows machine talking to itself (same-machine loopback)** at commit `18521fb` on `AMD Radeon RX 9060 XT` / `Windows-11-10.0.26300-SP0`. Even the STUN run only measures local STUN candidate-gathering overhead while both peers remain on the same machine; it does **not** measure two-machine internet latency, NAT traversal, or TURN relay performance.
+> **Single-Machine Loopback Caveat:** All measurements below were collected on **one Windows machine talking to itself (same-machine loopback)** at commit `a93c080` on `AMD Radeon RX 9060 XT` / `Windows-11-10.0.26300-SP0`. Even the STUN run only measures local STUN candidate-gathering overhead while both peers remain on the same machine; it does **not** measure two-machine internet latency, NAT traversal, or TURN relay performance.
 >
 > **Metric Scope:** `Avg Host Encode Time` measures GPU encode duration only and `Avg Network RTT` measures WebRTC transport round-trip time on loopback only; neither is total input-to-display latency.
 
-### Sustained Stream (`1280×720 @ 60 FPS`, `15 Mbps` Cap — [`bench/results/live_demo_stream.json`](bench/results/live_demo_stream.json))
+### Sustained Stream (`1280×720 @ 60 FPS`, `15 Mbps` Cap — [`bench/results/live_demo_stream.json`](bench/results/live_demo_stream.json), [`bench/results/sustained_e2e_15mbps.json`](bench/results/sustained_e2e_15mbps.json))
 
-| Metric | Measured Result |
+| Metric | Measured Result (`live_demo_stream.json`) |
 | :--- | :--- |
-| **Sustained Measurement Window** | `10.24 s` |
+| **Sustained Measurement Window** | `10.27 s` |
 | **Resolution / Target FPS / Bitrate Cap** | `1280×720 @ 60 FPS` (`15 Mbps` cap) |
-| **Cold-Edge Time to First Frame (single session)** | `934.4 ms` |
-| **Decoded Frames / Dropped Frames (10.24 s)** | `604` / `0` |
-| **Sustained Client FPS** | `59.0 FPS` |
-| **Host Frames Encoded** | `846` |
-| **Avg Host Encode Time** | `4.49 ms / frame` |
-| **Avg Stream Bitrate** | `14.82 Mbps` |
-| **Avg RTP Jitter** | `0.3 ms` |
+| **Cold-Edge Time to First Frame (single session)** | `941.6 ms` |
+| **Decoded Frames / Dropped Frames (10.27 s)** | `608` / `0` |
+| **Sustained Client FPS** | `59.2 FPS` |
+| **Host Frames Encoded** | `852` |
+| **Avg Host Encode Time** | `5.19 ms / frame` |
+| **Avg Stream Bitrate** | `14.88 Mbps` |
+| **Avg RTP Jitter** | `0.95 ms` |
 | **Avg Network RTT (same-machine loopback)** | `0.0 ms` |
+| **TWCC Feedback Count / RTX Packets Sent** | `227` / `0` |
 | **Selected Candidate Pair** | `host/host` |
 | **Frame Queue Drops (`slabDrops`)** | `0` |
-| **Host CPU (`sunday_stream_host.exe`)** | `10.8%` of 1 core (`0.9%` of 12-core system) |
-| **Host Memory (`Working Set` / `Private Bytes`)** | `91.1 MB` avg (`92.6 MB` peak) / `88.0 MB` avg (`89.6 MB` peak) |
+| **Host CPU (`sunday_stream_host.exe`)** | `8.8%` of 1 core (`0.7%` of 12-core system) |
+| **Host Memory (`Working Set` / `Private Bytes`)** | `81.6 MB` avg (`83.2 MB` peak) / `78.7 MB` avg (`80.3 MB` peak) |
 | **Capture / Color / Encoder / Codec** | `dxgi` / `d3d11_video_processor` / `h264_mf_hardware` / `video/H264` |
 
 ### Connection Time (10-Run Same-Machine Loopback, [`bench/connect_bench.py`](bench/connect_bench.py))
 
 | Path (Same Machine) | Answer Created (Median) | ICE + DTLS Connected (Median) | First Frame Shown (Median / P95) | Saved Results |
 | :--- | :--- | :--- | :--- | :--- |
-| **Same-Machine Loopback (No STUN)** | `43.0 ms` | `48.4 ms` | `228.9 ms` / `991.5 ms` | [`connect_bench_loopback.json`](bench/results/connect_bench_loopback.json) |
-| **Same-Machine Loopback + STUN Gathering (`stun.l.google.com:19302`)** | `163.0 ms` | `174.9 ms` | `365.4 ms` / `1537.4 ms` | [`connect_bench_stun_loopback.json`](bench/results/connect_bench_stun_loopback.json) |
+| **Same-Machine Loopback (No STUN)** | `37.0 ms` | `41.6 ms` | `221.1 ms` / `960.1 ms` | [`connect_bench_loopback.json`](bench/results/connect_bench_loopback.json) |
+| **Same-Machine Loopback + STUN Gathering (`stun.l.google.com:19302`)** | `133.5 ms` | `140.3 ms` | `297.4 ms` / `1078.0 ms` | [`connect_bench_stun_loopback.json`](bench/results/connect_bench_stun_loopback.json) |
 
 ### Not Measured / Missing Evidence
 
 The following have **not** been benchmarked in this repository yet:
 - **End-to-end input-to-display latency** (glass-to-glass timing from synthetic input event to rendered remote frame update).
 - **Two-machine LAN, real internet, NAT traversal, and TURN relay benchmarks** (all current runs are single-machine loopback).
-- **Network impairment simulation** (packet loss, jitter, added RTT, and bandwidth-cap shaping); AIMD/BWE congestion control is currently verified by unit tests only.
+- **Real OS/network packet-loss & bandwidth-shaping harness** (`tc netem` / Clumsy); `DelayBasedBwe` bottleneck adaptation (`10`, `12`, `14`, and `20 Mbps` 60 fps links) is verified by unit-level FIFO link simulations in `src/bwe.rs`.
 
 ### Reproduce Locally
 

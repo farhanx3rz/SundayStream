@@ -1,0 +1,32 @@
+﻿{
+  "hostVersion": "sunday-stream-rust-2",
+  "resolution": "1280x720",
+  "targetFps": 60,
+  "durationSec": 10.01,
+  "ttffMs": 1273.6,
+  "decodedFrames": 592,
+  "droppedFrames": 0,
+  "sustainedFps": 59.2,
+  "avgBitrateMbps": 14.81,
+  "avgJitterMs": 0.68,
+  "hostFramesEncoded": 597,
+  "avgHostEncodeMs": 5.14,
+  "slabDrops": 0,
+  "rtxPacketsSent": 0,
+  "twccFeedbackCount": 160,
+  "encoder": "h264_mf_hardware",
+  "capture": "dxgi",
+  "colorConvert": "d3d11_video_processor",
+  "codec": "video/H264",
+  "hostResources": {
+    "logicalCores": 12,
+    "hostCpuPercentOfOneCore": 10.3,
+    "hostCpuPercentOfSystem": 0.9,
+    "hostWorkingSetAvgMb": 82.0,
+    "hostWorkingSetPeakMb": 83.2,
+    "hostPrivateBytesAvgMb": 79.4,
+    "hostPrivateBytesPeakMb": 81.8
+  },
+  "gifPath": null,
+  "gifFrames": 0
+}
