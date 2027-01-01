@@ -413,8 +413,7 @@ impl StreamSession {
 
         let (mw, mh) = max_size.unwrap_or((0, 0));
         let bounds = display.bounds;
-        let clamped_max_bps = max_bitrate_bps.clamp(300_000, 50_000_000);
-        let start_bps = clamped_max_bps.min(25_000_000).max(4_000_000);
+        let (clamped_max_bps, start_bps) = compute_initial_bitrate_bps(max_bitrate_bps);
 
         let state = SharedState {
             display: Arc::new(Mutex::new(display)),
@@ -1053,6 +1052,12 @@ impl StreamSession {
     }
 }
 
+fn compute_initial_bitrate_bps(max_bitrate_bps: u32) -> (u32, u32) {
+    let clamped_max = max_bitrate_bps.clamp(300_000, 50_000_000);
+    let start_bps = clamped_max.min(25_000_000);
+    (clamped_max, start_bps)
+}
+
 fn evaluate_bwe_hysteresis_at(
     tier: i32,
     bps: u32,
@@ -1610,5 +1615,13 @@ mod tests {
             evaluate_bwe_hysteresis_at(1, 3_500_000, 0.0, t1 + Duration::from_millis(6000), &mut down, &mut up),
             Some(0)
         );
+    }
+
+    #[test]
+    fn compute_initial_bitrate_bps_respects_low_and_high_caps() {
+        assert_eq!(compute_initial_bitrate_bps(15_000_000), (15_000_000, 15_000_000));
+        assert_eq!(compute_initial_bitrate_bps(3_000_000), (3_000_000, 3_000_000));
+        assert_eq!(compute_initial_bitrate_bps(50_000_000), (50_000_000, 25_000_000));
+        assert_eq!(compute_initial_bitrate_bps(100_000), (300_000, 300_000));
     }
 }

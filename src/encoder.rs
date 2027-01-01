@@ -168,26 +168,9 @@ impl MfGpuAsyncEncoder {
             let (mft, dxgi_mgr, is_async) = selected.ok_or("No compatible D3D11 hardware MFT")?;
             let codec_api = mft.cast::<ICodecAPI>().ok();
             if let Some(api) = &codec_api {
-                let _ = api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &VARIANT::from(true));
-                let _ = api.SetValue(
-                    &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT,
-                    &VARIANT::from(0u32),
-                );
-                let _ = api.SetValue(&CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, &VARIANT::from(50u32));
-                // AMD AMF prefers CBR (0) for ultra-low-latency; NV/Intel use PeakConstrainedVBR (3)
-                let rc_mode = if vendor_id == 0x1002 { 0u32 } else { 3u32 };
-                let _ = api.SetValue(&CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, &VARIANT::from(rc_mode));
-                let _ = api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, &VARIANT::from(rate));
-                let _ = api.SetValue(
-                    &CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE,
-                    &VARIANT::from(rate.max(25_000_000)),
-                );
-                let _ = api.SetValue(
-                    &CODECAPI_AV_ENC_COMMON_BUFFER_SIZE,
-                    &VARIANT::from((rate / 2).max(200_000)),
-                );
-                let gop = (fps * if codec == VideoCodec::H265 { 60 } else { 4 }) as u32;
-                let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &VARIANT::from(gop));
+                Self::apply_codec_api_init(api, vendor_id, codec, fps, rate);
+            } else {
+                eprintln!("[sunday_stream][encoder] ICodecAPI unavailable on hardware MFT");
             }
 
             let event_gen = if is_async {
@@ -221,16 +204,87 @@ impl MfGpuAsyncEncoder {
         }
     }
 
+    unsafe fn apply_codec_api_init(
+        api: &ICodecAPI,
+        vendor_id: u32,
+        codec: VideoCodec,
+        fps: i32,
+        rate: u32,
+    ) {
+        set_codec_api_value(
+            api,
+            "AVLowLatencyMode",
+            &CODECAPI_AV_LOW_LATENCY_MODE,
+            &VARIANT::from(true),
+            "true",
+        );
+        set_codec_api_value(
+            api,
+            "AVEncMPVDefaultBPictureCount",
+            &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT,
+            &VARIANT::from(0u32),
+            "0",
+        );
+        set_codec_api_value(
+            api,
+            "AVEncCommonQualityVsSpeed",
+            &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED,
+            &VARIANT::from(50u32),
+            "50",
+        );
+        let rc_mode = select_mf_rate_control_mode(vendor_id);
+        set_codec_api_value(
+            api,
+            "AVEncCommonRateControlMode",
+            &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
+            &VARIANT::from(rc_mode),
+            &rc_mode.to_string(),
+        );
+        set_codec_api_value(
+            api,
+            "AVEncCommonMeanBitRate",
+            &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
+            &VARIANT::from(rate),
+            &rate.to_string(),
+        );
+        set_codec_api_value(
+            api,
+            "AVEncCommonMaxBitRate",
+            &CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE,
+            &VARIANT::from(rate),
+            &rate.to_string(),
+        );
+        let vbv_bytes = compute_vbv_buffer_size_bytes(rate);
+        set_codec_api_value(
+            api,
+            "AVEncCommonBufferSize",
+            &CODECAPI_AV_ENC_COMMON_BUFFER_SIZE,
+            &VARIANT::from(vbv_bytes),
+            &vbv_bytes.to_string(),
+        );
+        let gop = (fps * if codec == VideoCodec::H265 { 60 } else { 4 }) as u32;
+        set_codec_api_value(
+            api,
+            "AVEncMPVGOPSize",
+            &CODECAPI_AV_ENC_MPV_GOP_SIZE,
+            &VARIANT::from(gop),
+            &gop.to_string(),
+        );
+    }
+
     unsafe fn configure_mft(
         mft: &IMFTransform,
         subtype: windows::core::GUID,
         codec: VideoCodec,
-        _vendor_id: u32,
+        vendor_id: u32,
         w: i32,
         h: i32,
         fps: i32,
         rate: u32,
     ) -> Result<(), String> {
+        if let Ok(api) = mft.cast::<ICodecAPI>() {
+            Self::apply_codec_api_init(&api, vendor_id, codec, fps, rate);
+        }
         let out_type = MFCreateMediaType().map_err(|e| format!("out type: {e}"))?;
         out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| format!("{e}"))?;
         out_type.SetGUID(&MF_MT_SUBTYPE, &subtype).map_err(|e| format!("{e}"))?;
@@ -289,13 +343,48 @@ impl MfGpuAsyncEncoder {
         if rate == self.bitrate_bps {
             return;
         }
+        let prev = self.bitrate_bps;
         self.bitrate_bps = rate;
         if let Some(api) = &self.codec_api {
             unsafe {
-                let _ = api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, &VARIANT::from(rate));
-                let _ = api.SetValue(
+                if rate > prev {
+                    set_codec_api_value(
+                        api,
+                        "AVEncCommonMaxBitRate",
+                        &CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE,
+                        &VARIANT::from(rate),
+                        &rate.to_string(),
+                    );
+                    set_codec_api_value(
+                        api,
+                        "AVEncCommonMeanBitRate",
+                        &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
+                        &VARIANT::from(rate),
+                        &rate.to_string(),
+                    );
+                } else {
+                    set_codec_api_value(
+                        api,
+                        "AVEncCommonMeanBitRate",
+                        &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
+                        &VARIANT::from(rate),
+                        &rate.to_string(),
+                    );
+                    set_codec_api_value(
+                        api,
+                        "AVEncCommonMaxBitRate",
+                        &CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE,
+                        &VARIANT::from(rate),
+                        &rate.to_string(),
+                    );
+                }
+                let vbv_bytes = compute_vbv_buffer_size_bytes(rate);
+                set_codec_api_value(
+                    api,
+                    "AVEncCommonBufferSize",
                     &CODECAPI_AV_ENC_COMMON_BUFFER_SIZE,
-                    &VARIANT::from((rate / 2).max(200_000)),
+                    &VARIANT::from(vbv_bytes),
+                    &vbv_bytes.to_string(),
                 );
             }
         }
@@ -326,7 +415,13 @@ impl MfGpuAsyncEncoder {
 
             if force_keyframe {
                 if let Some(api) = &self.codec_api {
-                    let _ = api.SetValue(&CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME, &VARIANT::from(1u32));
+                    set_codec_api_value(
+                        api,
+                        "AVEncVideoForceKeyFrame",
+                        &CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME,
+                        &VARIANT::from(1u32),
+                        "1",
+                    );
                 }
             }
 
@@ -668,6 +763,43 @@ fn bgra_to_i420(bgra: &[u8], w: usize, h: usize, i420: &mut [u8]) {
     }
 }
 
+const AVENC_RATE_CONTROL_CBR: u32 = 0;
+const AVENC_RATE_CONTROL_PEAK_CONSTRAINED_VBR: u32 = 1;
+
+fn select_mf_rate_control_mode(vendor_id: u32) -> u32 {
+    if vendor_id == 0x1002 {
+        AVENC_RATE_CONTROL_CBR
+    } else {
+        AVENC_RATE_CONTROL_PEAK_CONSTRAINED_VBR
+    }
+}
+
+fn compute_vbv_buffer_size_bytes(bitrate_bps: u32) -> u32 {
+    // AVEncCommonBufferSize is in bytes; 0.5s of bitrate (bps / 16), floored at 64 KiB.
+    (bitrate_bps / 16).max(65_536)
+}
+
+unsafe fn set_codec_api_value(
+    api: &ICodecAPI,
+    prop_name: &str,
+    guid: &windows::core::GUID,
+    val: &VARIANT,
+    summary: &str,
+) -> bool {
+    match api.SetValue(guid, val) {
+        Ok(()) => {
+            eprintln!("[sunday_stream][encoder] ICodecAPI::SetValue({prop_name}={summary}) -> ok");
+            true
+        }
+        Err(e) => {
+            eprintln!(
+                "[sunday_stream][encoder] ICodecAPI::SetValue({prop_name}={summary}) -> err: {e}"
+            );
+            false
+        }
+    }
+}
+
 const CODECAPI_AV_LOW_LATENCY_MODE: windows::core::GUID =
     windows::core::GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
 const CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT: windows::core::GUID =
@@ -699,7 +831,7 @@ mod tests {
                 let idx = (y * (w as usize) + x) * 4;
                 let s = seed as usize;
                 buf[idx] = ((x * 7 + y * 3 + s * 13) & 0xFF) as u8;
-                buf[idx + 1] = ((x * 11 ^ y * 5 ^ (s * 29)) & 0xFF) as u8;
+                buf[idx + 1] = (((x * 11) ^ (y * 5) ^ (s * 29)) & 0xFF) as u8;
                 buf[idx + 2] = ((x * 3 + y * 17 + s * 41) & 0xFF) as u8;
                 buf[idx + 3] = 255;
             }
@@ -762,5 +894,20 @@ mod tests {
         // Live increase back to 2 Mbps
         enc.set_bitrate(2_000_000);
         assert_eq!(enc.current_raw_bitrate(), Ok(2_000_000));
+    }
+
+    #[test]
+    fn mf_rate_control_mode_selects_cbr_for_amd_and_peak_vbr_for_others() {
+        assert_eq!(select_mf_rate_control_mode(0x1002), 0);
+        assert_eq!(select_mf_rate_control_mode(0x10DE), 1);
+        assert_eq!(select_mf_rate_control_mode(0x8086), 1);
+        assert_eq!(select_mf_rate_control_mode(0), 1);
+    }
+
+    #[test]
+    fn vbv_buffer_size_bytes_scales_with_cap() {
+        assert_eq!(compute_vbv_buffer_size_bytes(15_000_000), 937_500);
+        assert_eq!(compute_vbv_buffer_size_bytes(5_000_000), 312_500);
+        assert_eq!(compute_vbv_buffer_size_bytes(300_000), 65_536);
     }
 }

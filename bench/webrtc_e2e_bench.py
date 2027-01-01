@@ -317,6 +317,27 @@ class NdjsonHostClient:
         )
         self._lock = threading.Lock()
         self._next_id = 1
+        self._stderr_lines: list[str] = []
+        self._stderr_lock = threading.Lock()
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr, name="host-stderr-drain", daemon=True
+        )
+        self._stderr_thread.start()
+
+    def _drain_stderr(self) -> None:
+        if self.proc.stderr is None:
+            return
+        try:
+            for line in self.proc.stderr:
+                with self._stderr_lock:
+                    if len(self._stderr_lines) < 500:
+                        self._stderr_lines.append(line.rstrip("\r\n"))
+        except Exception:
+            pass
+
+    def get_stderr(self) -> list[str]:
+        with self._stderr_lock:
+            return list(self._stderr_lines)
 
     def request(self, cmd: str, payload: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -328,7 +349,7 @@ class NdjsonHostClient:
             self.proc.stdin.flush()
             line = self.proc.stdout.readline()
             if not line:
-                stderr = self.proc.stderr.read() if self.proc.stderr else ""
+                stderr = "\n".join(self.get_stderr())
                 raise RuntimeError(f"Host exited unexpectedly on {cmd}: {stderr}")
             reply = json.loads(line)
             if not reply.get("ok"):
@@ -456,7 +477,7 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 await page.goto(f"http://127.0.0.1:{port}/receiver", wait_until="domcontentloaded")
 
                 first_stats = None
-                for _ in range(150):
+                for _ in range(400):
                     st = await page.evaluate("window.__benchStats()")
                     if st["w"] >= 320 and st["h"] >= 240 and st["rs"] >= 2:
                         first_stats = st
@@ -476,8 +497,9 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 prev_bytes = (s0.get("rtp") or {}).get("bytesReceived", 0)
                 prev_t = start_bench
                 fps_samples: list[float] = []
-                mbps_samples: list[float] = []
+                mbps_samples: list[tuple[float, float]] = []
                 jitter_samples: list[float] = []
+                drop_sent = False
 
                 rec_start = 2.0
                 rec_end = 5.6
@@ -492,6 +514,17 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     if elapsed >= args.duration:
                         break
 
+                    if args.drop_bitrate_mbps is not None and not drop_sent and elapsed >= args.drop_after_sec:
+                        drop_sent = True
+                        host.request(
+                            "session_update",
+                            {
+                                "sessionId": sid,
+                                "updateBitrate": True,
+                                "maxBitrateMbps": args.drop_bitrate_mbps,
+                            },
+                        )
+
                     if elapsed >= next_diag_t:
                         next_diag_t += 0.5
                         cur = await page.evaluate("window.__benchStats()")
@@ -504,7 +537,7 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         prev_t = now
                         if rtp.get("framesPerSecond", 0) > 0:
                             fps_samples.append(float(rtp["framesPerSecond"]))
-                        mbps_samples.append(mbps)
+                        mbps_samples.append((elapsed, mbps))
                         jitter_samples.append(float(rtp.get("jitterMs", 0.0)))
 
                     if args.record_gif and rec_start <= elapsed <= rec_end and elapsed >= next_gif_t:
@@ -514,7 +547,7 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         enc_name = latest_diag.get("encoder") or "h264_mf_hardware"
                         fps_now = rtp.get("framesPerSecond") or args.fps
                         dropped_now = cur.get("droppedVideoFrames", 0)
-                        mbps_now = mbps_samples[-1] if mbps_samples else 0.0
+                        mbps_now = mbps_samples[-1][1] if mbps_samples else 0.0
                         hud = (
                             f"LIVE WEBRTC CAPTURE  |  {cur['w']}x{cur['h']} @ {fps_now:.0f} FPS  |  "
                             f"Dropped: {dropped_now}  |  {mbps_now:.1f} Mbps  |  {enc_name}"
@@ -558,7 +591,7 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         frames_enc = max(1, int(final_diag.get("framesEncoded", 0)))
         avg_encode_ms = (float(final_diag.get("totalEncodeTime", 0.0)) / frames_enc) * 1000.0
 
-        return {
+        out: dict[str, Any] = {
             "hostVersion": status.get("version"),
             "resolution": f"{s1['w']}x{s1['h']}",
             "targetFps": args.fps,
@@ -579,6 +612,16 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "gifPath": args.record_gif if gif_frames else None,
             "gifFrames": len(gif_frames),
         }
+        if args.drop_bitrate_mbps is not None:
+            before_vals = [m for (t, m) in mbps_samples if t <= args.drop_after_sec]
+            after_vals = [m for (t, m) in mbps_samples if t >= args.drop_after_sec + 1.0]
+            out["dropBitrateMbps"] = args.drop_bitrate_mbps
+            out["dropAfterSec"] = args.drop_after_sec
+            out["beforeDropAvgMbps"] = round(sum(before_vals) / max(len(before_vals), 1), 2)
+            out["afterDropAvgMbps"] = round(sum(after_vals) / max(len(after_vals), 1), 2)
+        if args.show_host_stderr:
+            out["hostStderr"] = host.get_stderr()
+        return out
     finally:
         if motion_proc is not None:
             try:
@@ -604,6 +647,9 @@ def main() -> int:
     ap.add_argument("--codec", default="H264", help="Preferred codec (H264 or H265)")
     ap.add_argument("--motion-window", action="store_true", help="Open fullscreen 60 FPS synthetic motion target")
     ap.add_argument("--record-gif", help="Optional path to save real decoded WebRTC demo GIF")
+    ap.add_argument("--drop-bitrate-mbps", type=float, default=None, help="Optional mid-session bitrate cap update (Mbps)")
+    ap.add_argument("--drop-after-sec", type=float, default=5.0, help="Seconds into window before sending bitrate cap update")
+    ap.add_argument("--show-host-stderr", action="store_true", help="Include host stderr lines in JSON output")
     args = ap.parse_args()
 
     result = asyncio.run(run_benchmark(args))
