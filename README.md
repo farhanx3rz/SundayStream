@@ -47,7 +47,7 @@ Controlled via a **stdin/stdout NDJSON IPC protocol**, it runs as a headless bin
 - **GPU Color Conversion (`gpu_convert.rs`)** — Converts RGB desktop surfaces to `DXGI_FORMAT_NV12` (BT.709) on the GPU using `ID3D11VideoProcessor` backed by a 4-slot texture ring buffer.
 - **Async Hardware Video Encoding (`encoder.rs`)** — Uses `IMFDXGIDeviceManager` + `MFCreateDXGISurfaceBuffer` for asynchronous hardware H.264 and H.265/HEVC encoding with `ICodecAPI` rate-control (CBR on AMD, PeakConstrainedVBR on NVIDIA/Intel), live bitrate updates, and an automatic **OpenH264** CPU fallback.
 - **Low-Latency RTP & Frame Slot (`rtp_packetizer.rs`, `session.rs`)** — Custom RFC 6184 (H.264 STAP-A/FU-A) and RFC 7798 (H.265 AP/FU) packetization over `TrackLocalStaticRTP`, adaptive `playout-delay` RTP header extension (`0/0` on `<= 5 ms` RTT & `< 1%` loss, stepping up to `0/2`, `1/8`, `2/15` as RTT/loss increase), and a 1-slot frame queue that preserves queued keyframes and requests an IDR whenever an unsent P-frame is dropped.
-- **Adaptive Congestion Control & Fast ICE (`session.rs`)** — Monitors RTCP `ReceiverReport` RTT/loss and REMB with AIMD bitrate control, hysteresis resolution scaling (`2.5s` down / `6s` up), mDNS `.local` disabled on `SettingEngine` to avoid resolution stalls, trickle ICE (`ice_candidate`), and configurable STUN/TURN `iceServers`.
+- **Adaptive Congestion Control, NACK/RTX & Fast ICE (`bwe.rs`, `session.rs`)** — Tracks **TWCC** (`transport-cc`) delay gradients (GCC-style overuse/underuse/normal) with a softened RTCP `ReceiverReport` loss safety net (`>= 8%` loss), answers NACKs from a 1024-slot RTP send history (`20–120 ms` RTT-scaled cooldown, `4` max retransmits) with a `500 ms` keyframe storm throttle, uses text-preserving resolution hysteresis (`4 s` downscale with static-screen protection / `2.5 s` recovery), disables mDNS `.local` on `SettingEngine`, and supports trickle ICE (`ice_candidate`) + STUN/TURN `iceServers`.
 - **OS Timer & Power Hygiene (`main.rs`, `session.rs`)** — Configures `timeBeginPeriod(1)` and Windows 11 `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` for consistent frame pacing.
 - **Remote Input & Focus Detection (`input.rs`, `focus.rs`)** — Injects mouse, keyboard (scancode + Unicode), and native **`PT_PEN` stylus** events via `CreateSyntheticPointerDevice` (with mouse fallback), plus a 40 ms debounced COM MTA **`IUIAutomation`** text-focus probe (`0x17`).
 - **Resilient System Audio (`audio.rs`)** — Captures system audio via **WASAPI loopback**, encodes with **Opus (`48 kHz` stereo)**, propagates `AUDCLNT_E_DEVICE_INVALIDATED` / `AUDCLNT_E_SERVICE_NOT_RUNNING` errors for automatic restart, and reopens automatically when the Windows default render device changes.
@@ -160,7 +160,8 @@ SundayStream/
 │   ├── gpu_convert.rs          # D3D11VideoProcessor RGB -> NV12 BT.709 converter
 │   ├── encoder.rs              # Async Media Foundation H.264/H.265 + OpenH264 fallback
 │   ├── rtp_packetizer.rs       # RFC 6184 (H.264) & RFC 7798 (H.265) RTP packetizer
-│   ├── session.rs              # WebRTC PeerConnection, BWE/AIMD, 1-slot frame pipeline
+│   ├── bwe.rs                  # TWCC/GCC delay-based BWE, NACK/RTX history & text-safe scaling
+│   ├── session.rs              # WebRTC PeerConnection, BWE/RTX, 1-slot frame pipeline
 │   ├── audio.rs                # WASAPI loopback capture & Opus encoding w/ recovery
 │   ├── input.rs                # Mouse, keyboard & PT_PEN synthetic stylus injection
 │   └── focus.rs                # Debounced UIAutomation text-focus probe
@@ -237,7 +238,7 @@ cargo build --release
 ## Diagnostics & Troubleshooting
 
 - Query `status` for `authRequired`, `uptimeMs`, `processReadyAtMs`, `displays`, `hostIps`, `codecs`, and active `sessions`.
-- Query `session_diag` for `timings` (`offerReceivedMs`, `answerCreatedMs`, `iceConnectedMs`, `dtlsConnectedMs`, `firstFrameEncodedMs`, `firstRtpSentMs`), `bweTargetBps`, `rttMs`, `lossRate`, `slabDrops`, `audioRestarts`, `inputEventsAccepted`, `inputEventsRejected`, `disconnectedForMs`, `encoder`, `capture`, and `colorConvert`.
+- Query `session_diag` for `timings` (`offerReceivedMs`, `answerCreatedMs`, `iceConnectedMs`, `dtlsConnectedMs`, `firstFrameEncodedMs`, `firstRtpSentMs`), `bweTargetBps`, `rttMs`, `lossRate`, `nackCount`, `rtxPacketsSent`, `twccFeedbackCount`, `slabDrops`, `audioRestarts`, `inputEventsAccepted`, `inputEventsRejected`, `disconnectedForMs`, `encoder`, `capture`, and `colorConvert`.
 - `ICodecAPI::SetValue` results and WASAPI audio recovery events are logged to `stderr` so `stdout` remains clean NDJSON.
 
 ---

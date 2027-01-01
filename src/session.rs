@@ -4,7 +4,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use tokio::sync::{mpsc, Notify};
-use webrtc::api::interceptor_registry::register_default_interceptors;
+use webrtc::api::interceptor_registry::configure_rtcp_reports;
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_HEVC, MIME_TYPE_OPUS};
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
@@ -25,12 +25,14 @@ use webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use webrtc::rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate;
 use webrtc::rtcp::receiver_report::ReceiverReport;
+use webrtc::rtcp::transport_feedbacks::transport_layer_cc::TransportLayerCc;
 use webrtc::rtcp::transport_feedbacks::transport_layer_nack::TransportLayerNack;
+use webrtc::rtp::extension::transport_cc_extension::TransportCcExtension;
 use webrtc::rtp::extension::HeaderExtension;
 use webrtc::rtp_transceiver::rtp_codec::{
     RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability, RTPCodecType,
 };
-use webrtc::rtp_transceiver::RTCPFeedback;
+use webrtc::rtp_transceiver::{RTCPFeedback, TYPE_RTCP_FB_TRANSPORT_CC};
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_local::TrackLocal;
@@ -44,6 +46,7 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::audio::AudioLoopback;
+use crate::bwe::{evaluate_bwe_hysteresis_at, DelayBasedBwe, RtpSendHistory};
 use crate::capture::{poll_cursor_shape, scale_bgra_even, CaptureOutcome, DesktopCapturer};
 use crate::encoder::{MfGpuAsyncEncoder, OpenH264Backend, VideoCodec};
 use crate::focus::TextFocusProbe;
@@ -53,6 +56,9 @@ use crate::protocol::{DisplayInfo, IceServerConfig, SessionDiag, SessionTimings,
 use crate::rtp_packetizer::{adaptive_playout_delay, is_keyframe, packetize_annex_b};
 
 const PLAYOUT_DELAY_URI: &str = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
+const TRANSPORT_CC_URI: &str =
+    "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
+const KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(500);
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -224,6 +230,9 @@ struct SharedState {
     color_convert_name: Arc<Mutex<String>>,
     error_msg: Arc<Mutex<String>>,
     nack_count: Arc<AtomicU64>,
+    rtx_packets_sent: Arc<AtomicU64>,
+    twcc_feedback_count: Arc<AtomicU64>,
+    active_motion: Arc<AtomicBool>,
     slab_drops: Arc<AtomicU64>,
     rtt_ms_bits: Arc<AtomicU64>,
     loss_rate_bits: Arc<AtomicU64>,
@@ -363,6 +372,10 @@ impl StreamSession {
                 parameter: "".into(),
             },
             RTCPFeedback {
+                typ: TYPE_RTCP_FB_TRANSPORT_CC.to_owned(),
+                parameter: "".into(),
+            },
+            RTCPFeedback {
                 typ: "ccm".into(),
                 parameter: "fir".into(),
             },
@@ -449,10 +462,16 @@ impl StreamSession {
             RTPCodecType::Video,
             None,
         );
+        let _ = me.register_header_extension(
+            RTCRtpHeaderExtensionCapability {
+                uri: TRANSPORT_CC_URI.to_owned(),
+            },
+            RTPCodecType::Video,
+            None,
+        );
 
         let mut registry = Registry::new();
-        registry = register_default_interceptors(registry, &mut me)
-            .map_err(|e| format!("register_default_interceptors: {e}"))?;
+        registry = configure_rtcp_reports(registry);
 
         let (ice_servers, has_stun, has_turn) = build_rtc_ice_servers(stun_server, ice_servers_cfg);
 
@@ -502,6 +521,9 @@ impl StreamSession {
             color_convert_name: Arc::new(Mutex::new(String::new())),
             error_msg: Arc::new(Mutex::new(String::new())),
             nack_count: Arc::new(AtomicU64::new(0)),
+            rtx_packets_sent: Arc::new(AtomicU64::new(0)),
+            twcc_feedback_count: Arc::new(AtomicU64::new(0)),
+            active_motion: Arc::new(AtomicBool::new(true)),
             slab_drops: Arc::new(AtomicU64::new(0)),
             rtt_ms_bits: Arc::new(AtomicU64::new(0)),
             loss_rate_bits: Arc::new(AtomicU64::new(0)),
@@ -760,34 +782,129 @@ impl StreamSession {
             .await
             .map_err(|e| format!("add video track: {e}"))?;
 
-        // RTCP feedback reader: PLI, FIR, NACK, REMB, ReceiverReport (RTT + loss) + BWE hysteresis
+        let rtx_history = Arc::new(Mutex::new(RtpSendHistory::new()));
+        let bwe = Arc::new(Mutex::new(DelayBasedBwe::new(start_bps, clamped_max_bps)));
+        let twcc_seq = Arc::new(AtomicU32::new(1));
+        let bwe_epoch = Instant::now();
+
+        // RTCP feedback reader: PLI, FIR, NACK/RTX, TWCC delay-BWE, REMB, ReceiverReport + BWE hysteresis
         {
             let st = state.clone();
+            let rtx_hist = Arc::clone(&rtx_history);
+            let bwe_ctl = Arc::clone(&bwe);
+            let twcc_seq_rtx = Arc::clone(&twcc_seq);
+            let vt_rtx = Arc::clone(&video_track);
             tokio::spawn(async move {
                 let mut down_since: Option<Instant> = None;
                 let mut up_since: Option<Instant> = None;
+                let mut last_rtcp_kf: Option<Instant> = None;
                 while !st.closed.load(Ordering::Acquire) {
                     match video_sender.read_rtcp().await {
                         Ok((pkts, _)) => {
-                            let mut loss_updated = false;
+                            let now = Instant::now();
+                            let mut bwe_updated = false;
                             for pkt in pkts {
                                 let any = pkt.as_any();
                                 if any.is::<PictureLossIndication>() || any.is::<FullIntraRequest>()
                                 {
-                                    st.force_keyframe.store(true, Ordering::Release);
-                                } else if any.is::<TransportLayerNack>() {
+                                    let allow_kf = last_rtcp_kf
+                                        .map(|t| {
+                                            now.saturating_duration_since(t)
+                                                >= KEYFRAME_MIN_INTERVAL
+                                        })
+                                        .unwrap_or(true);
+                                    if allow_kf {
+                                        last_rtcp_kf = Some(now);
+                                        st.force_keyframe.store(true, Ordering::Release);
+                                    }
+                                } else if let Some(nack) = any.downcast_ref::<TransportLayerNack>()
+                                {
                                     st.nack_count.fetch_add(1, Ordering::Relaxed);
+                                    let mut seqs = Vec::new();
+                                    for pair in &nack.nacks {
+                                        seqs.extend(*pair);
+                                    }
+                                    let rtt =
+                                        f64::from_bits(st.rtt_ms_bits.load(Ordering::Relaxed));
+                                    let plan = rtx_hist
+                                        .lock()
+                                        .map(|mut h| h.collect_nack_retransmits(&seqs, now, rtt))
+                                        .unwrap_or_default();
+                                    if !plan.packets.is_empty() {
+                                        let loss = f64::from_bits(
+                                            st.loss_rate_bits.load(Ordering::Relaxed),
+                                        );
+                                        let pd = adaptive_playout_delay(rtt, loss);
+                                        for rtx_pkt in plan.packets {
+                                            if st.closed.load(Ordering::Acquire) {
+                                                break;
+                                            }
+                                            let tseq =
+                                                twcc_seq_rtx.fetch_add(1, Ordering::Relaxed) as u16;
+                                            let exts = [
+                                                HeaderExtension::PlayoutDelay(pd),
+                                                HeaderExtension::TransportCc(
+                                                    TransportCcExtension {
+                                                        transport_sequence: tseq,
+                                                    },
+                                                ),
+                                            ];
+                                            let send_us = now
+                                                .saturating_duration_since(bwe_epoch)
+                                                .as_micros()
+                                                as i64;
+                                            if let Ok(mut b) = bwe_ctl.lock() {
+                                                b.record_sent(
+                                                    tseq,
+                                                    send_us,
+                                                    rtx_pkt.payload.len() + 12,
+                                                );
+                                            }
+                                            if vt_rtx
+                                                .write_rtp_with_extensions(&rtx_pkt, &exts)
+                                                .await
+                                                .is_ok()
+                                            {
+                                                st.rtx_packets_sent.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        }
+                                    } else if plan.missing_count > 0 {
+                                        let allow_kf = last_rtcp_kf
+                                            .map(|t| {
+                                                now.saturating_duration_since(t)
+                                                    >= KEYFRAME_MIN_INTERVAL
+                                            })
+                                            .unwrap_or(true);
+                                        if allow_kf {
+                                            last_rtcp_kf = Some(now);
+                                            st.force_keyframe.store(true, Ordering::Release);
+                                        }
+                                    }
+                                } else if let Some(tcc) = any.downcast_ref::<TransportLayerCc>() {
+                                    st.twcc_feedback_count.fetch_add(1, Ordering::Relaxed);
+                                    let max_cap = st.max_bitrate_bps.load(Ordering::Relaxed);
+                                    if let Ok(mut b) = bwe_ctl.lock() {
+                                        b.set_max_bitrate(max_cap);
+                                        if let Some(next_bps) = b.on_twcc_feedback(tcc, now) {
+                                            st.target_bps.store(next_bps, Ordering::Release);
+                                            bwe_updated = true;
+                                        }
+                                    }
                                 } else if let Some(remb) =
                                     any.downcast_ref::<ReceiverEstimatedMaximumBitrate>()
                                 {
                                     let max_cap = st.max_bitrate_bps.load(Ordering::Relaxed);
-                                    let clamped = (remb.bitrate as u32).clamp(300_000, max_cap);
-                                    st.target_bps.store(clamped, Ordering::Release);
+                                    if let Ok(mut b) = bwe_ctl.lock() {
+                                        b.set_max_bitrate(max_cap);
+                                        if let Some(next_bps) = b.on_remb(remb.bitrate as u32) {
+                                            st.target_bps.store(next_bps, Ordering::Release);
+                                            bwe_updated = true;
+                                        }
+                                    }
                                 } else if let Some(rr) = any.downcast_ref::<ReceiverReport>() {
                                     if let Some(rep) = rr.reports.first() {
                                         let loss = (rep.fraction_lost as f64) / 256.0;
                                         st.loss_rate_bits.store(loss.to_bits(), Ordering::Release);
-                                        loss_updated = true;
 
                                         if rep.last_sender_report != 0 && rep.delay != 0 {
                                             let now_c = ntp_compact_now();
@@ -800,25 +917,18 @@ impl StreamSession {
                                                     .store(rtt_ms.to_bits(), Ordering::Release);
                                             }
                                         }
+
+                                        let max_cap = st.max_bitrate_bps.load(Ordering::Relaxed);
+                                        if let Ok(mut b) = bwe_ctl.lock() {
+                                            b.set_max_bitrate(max_cap);
+                                            let next_bps = b.on_rr_loss(loss, now);
+                                            st.target_bps.store(next_bps, Ordering::Release);
+                                        }
+                                        bwe_updated = true;
                                     }
                                 }
                             }
-                            if loss_updated {
-                                let bps = st.target_bps.load(Ordering::Relaxed);
-                                let loss =
-                                    f64::from_bits(st.loss_rate_bits.load(Ordering::Relaxed));
-                                // AIMD loss response
-                                let max_cap = st.max_bitrate_bps.load(Ordering::Relaxed);
-                                if loss >= 0.06 {
-                                    let factor = (1.0 - 0.5 * loss).clamp(0.72, 0.88);
-                                    let next =
-                                        ((bps as f64 * factor) as u32).clamp(300_000, max_cap);
-                                    st.target_bps.store(next, Ordering::Release);
-                                } else if loss < 0.02 && bps < max_cap {
-                                    let next = ((bps as f64 * 1.15 + 250_000.0) as u32)
-                                        .clamp(300_000, max_cap);
-                                    st.target_bps.store(next, Ordering::Release);
-                                }
+                            if bwe_updated {
                                 evaluate_bwe_hysteresis(&st, &mut down_since, &mut up_since);
                             }
                         }
@@ -858,6 +968,9 @@ impl StreamSession {
             let st = state.clone();
             let slot = Arc::clone(&frame_slot);
             let vt = Arc::clone(&video_track);
+            let rtx_hist = Arc::clone(&rtx_history);
+            let bwe_ctl = Arc::clone(&bwe);
+            let twcc_seq_fwd = Arc::clone(&twcc_seq);
             tokio::spawn(async move {
                 let mut seq: u16 = 1;
                 while let Some((annex_b, rtp_ts_90k)) = slot.take().await {
@@ -867,11 +980,25 @@ impl StreamSession {
                     let rtt = f64::from_bits(st.rtt_ms_bits.load(Ordering::Relaxed));
                     let loss = f64::from_bits(st.loss_rate_bits.load(Ordering::Relaxed));
                     let pd = adaptive_playout_delay(rtt, loss);
-                    let exts = [HeaderExtension::PlayoutDelay(pd)];
                     let pkts = packetize_annex_b(selected_codec, &annex_b, rtp_ts_90k, &mut seq);
                     for pkt in pkts {
                         if st.closed.load(Ordering::Acquire) {
                             break;
+                        }
+                        let now = Instant::now();
+                        let tseq = twcc_seq_fwd.fetch_add(1, Ordering::Relaxed) as u16;
+                        let exts = [
+                            HeaderExtension::PlayoutDelay(pd),
+                            HeaderExtension::TransportCc(TransportCcExtension {
+                                transport_sequence: tseq,
+                            }),
+                        ];
+                        let send_us = now.saturating_duration_since(bwe_epoch).as_micros() as i64;
+                        if let Ok(mut h) = rtx_hist.lock() {
+                            h.record(pkt.clone(), now);
+                        }
+                        if let Ok(mut b) = bwe_ctl.lock() {
+                            b.record_sent(tseq, send_us, pkt.payload.len() + 12);
                         }
                         if vt.write_rtp_with_extensions(&pkt, &exts).await.is_ok() {
                             set_timestamp_once(&st.first_rtp_sent_ms);
@@ -1188,6 +1315,8 @@ impl StreamSession {
             rtt_ms: f64::from_bits(self.state.rtt_ms_bits.load(Ordering::Relaxed)),
             loss_rate: f64::from_bits(self.state.loss_rate_bits.load(Ordering::Relaxed)),
             nack_count: self.state.nack_count.load(Ordering::Relaxed),
+            rtx_packets_sent: self.state.rtx_packets_sent.load(Ordering::Relaxed),
+            twcc_feedback_count: self.state.twcc_feedback_count.load(Ordering::Relaxed),
             slab_drops: self.state.slab_drops.load(Ordering::Relaxed),
             audio_restarts,
             input_events_accepted: self.state.input_events_accepted.load(Ordering::Relaxed),
@@ -1264,50 +1393,6 @@ fn compute_initial_bitrate_bps(max_bitrate_bps: u32) -> (u32, u32) {
     (clamped_max, start_bps)
 }
 
-fn evaluate_bwe_hysteresis_at(
-    tier: i32,
-    bps: u32,
-    loss: f64,
-    now: Instant,
-    down_since: &mut Option<Instant>,
-    up_since: &mut Option<Instant>,
-) -> Option<i32> {
-    let down_thresh = match tier {
-        0 => 2_500_000,
-        1 => 1_200_000,
-        2 => 700_000,
-        _ => 0,
-    };
-    if tier < 3 && bps < down_thresh {
-        *up_since = None;
-        let start = *down_since.get_or_insert(now);
-        if now.saturating_duration_since(start) >= Duration::from_millis(2500) {
-            *down_since = None;
-            return Some(tier + 1);
-        }
-        return None;
-    }
-    *down_since = None;
-
-    if tier > 0 && loss < 0.02 {
-        let up_thresh = match tier {
-            3 => 1_000_000,
-            2 => 1_800_000,
-            _ => 3_200_000,
-        };
-        if bps >= up_thresh {
-            let start = *up_since.get_or_insert(now);
-            if now.saturating_duration_since(start) >= Duration::from_millis(6000) {
-                *up_since = None;
-                return Some(tier - 1);
-            }
-            return None;
-        }
-    }
-    *up_since = None;
-    None
-}
-
 fn evaluate_bwe_hysteresis(
     st: &SharedState,
     down_since: &mut Option<Instant>,
@@ -1316,9 +1401,16 @@ fn evaluate_bwe_hysteresis(
     let tier = st.bwe_scale_tier.load(Ordering::Relaxed);
     let bps = st.target_bps.load(Ordering::Relaxed);
     let loss = f64::from_bits(st.loss_rate_bits.load(Ordering::Relaxed));
-    if let Some(next_tier) =
-        evaluate_bwe_hysteresis_at(tier, bps, loss, Instant::now(), down_since, up_since)
-    {
+    let active_motion = st.active_motion.load(Ordering::Acquire);
+    if let Some(next_tier) = evaluate_bwe_hysteresis_at(
+        tier,
+        bps,
+        loss,
+        active_motion,
+        Instant::now(),
+        down_since,
+        up_since,
+    ) {
         st.bwe_scale_tier.store(next_tier, Ordering::Release);
         st.force_keyframe.store(true, Ordering::Release);
     }
@@ -1412,6 +1504,8 @@ fn run_video_loop(
     let mut settle_remaining = 0usize;
     let mut last_cursor_shape = "default";
     let start_epoch = Instant::now();
+    let mut motion_window_start = Instant::now();
+    let mut motion_changed_frames = 0u32;
 
     // Pre-warm GPU converter & encoder immediately before DTLS finishes
     if let Some(dev) = capturer.d3d11_device().cloned() {
@@ -1588,6 +1682,17 @@ fn run_video_loop(
                 continue;
             }
         };
+
+        if changed {
+            motion_changed_frames = motion_changed_frames.saturating_add(1);
+        }
+        if motion_window_start.elapsed() >= Duration::from_millis(500) {
+            state
+                .active_motion
+                .store(motion_changed_frames >= 4, Ordering::Release);
+            motion_changed_frames = 0;
+            motion_window_start = Instant::now();
+        }
 
         let still_ms = if settle_remaining > 0 {
             const SETTLE: [u64; 6] = [35, 50, 70, 95, 120, 150];
@@ -1885,9 +1990,9 @@ mod tests {
         let mut down = None;
         let mut up = None;
 
-        // Tier 0 -> 1 requires bps < 2_500_000 sustained for >= 2500ms
+        // Tier 0 -> 1 requires bps < 1_800_000 sustained for >= 4000ms during active motion
         assert_eq!(
-            evaluate_bwe_hysteresis_at(0, 1_500_000, 0.0, t0, &mut down, &mut up),
+            evaluate_bwe_hysteresis_at(0, 1_500_000, 0.0, true, t0, &mut down, &mut up),
             None
         );
         assert_eq!(
@@ -1895,7 +2000,8 @@ mod tests {
                 0,
                 1_500_000,
                 0.0,
-                t0 + Duration::from_millis(2400),
+                true,
+                t0 + Duration::from_millis(3900),
                 &mut down,
                 &mut up
             ),
@@ -1906,25 +2012,27 @@ mod tests {
                 0,
                 1_500_000,
                 0.0,
-                t0 + Duration::from_millis(2500),
+                true,
+                t0 + Duration::from_millis(4000),
                 &mut down,
                 &mut up
             ),
             Some(1)
         );
 
-        // Tier 1 -> 0 requires bps >= 3_200_000 and loss < 0.02 sustained for >= 6000ms
+        // Tier 1 -> 0 requires bps >= 2_200_000 and loss < 0.03 sustained for >= 2500ms
         let t1 = t0 + Duration::from_secs(10);
         assert_eq!(
-            evaluate_bwe_hysteresis_at(1, 3_500_000, 0.0, t1, &mut down, &mut up),
+            evaluate_bwe_hysteresis_at(1, 2_400_000, 0.0, true, t1, &mut down, &mut up),
             None
         );
         assert_eq!(
             evaluate_bwe_hysteresis_at(
                 1,
-                3_500_000,
+                2_400_000,
                 0.0,
-                t1 + Duration::from_millis(5900),
+                true,
+                t1 + Duration::from_millis(2400),
                 &mut down,
                 &mut up
             ),
@@ -1933,9 +2041,10 @@ mod tests {
         assert_eq!(
             evaluate_bwe_hysteresis_at(
                 1,
-                3_500_000,
+                2_400_000,
                 0.0,
-                t1 + Duration::from_millis(6000),
+                true,
+                t1 + Duration::from_millis(2500),
                 &mut down,
                 &mut up
             ),

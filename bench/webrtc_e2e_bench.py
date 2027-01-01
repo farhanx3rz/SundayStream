@@ -711,6 +711,8 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "hostFramesEncoded": final_diag.get("framesEncoded"),
             "avgHostEncodeMs": round(avg_encode_ms, 2),
             "slabDrops": final_diag.get("slabDrops", 0),
+            "rtxPacketsSent": final_diag.get("rtxPacketsSent", 0),
+            "twccFeedbackCount": final_diag.get("twccFeedbackCount", 0),
             "encoder": final_diag.get("encoder"),
             "capture": final_diag.get("capture"),
             "colorConvert": final_diag.get("colorConvert"),

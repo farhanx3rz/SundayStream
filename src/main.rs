@@ -1,5 +1,6 @@
 mod audio;
 mod auth;
+mod bwe;
 mod capture;
 mod display;
 mod encoder;

@@ -134,6 +134,8 @@ pub struct SessionDiag {
     pub rtt_ms: f64,
     pub loss_rate: f64,
     pub nack_count: u64,
+    pub rtx_packets_sent: u64,
+    pub twcc_feedback_count: u64,
     pub slab_drops: u64,
     pub audio_restarts: u64,
     pub input_events_accepted: u64,
