@@ -17,6 +17,12 @@ const TWCC_BURST_WINDOW_US: i64 = 5_000;
 const BWE_MIN_BPS: u32 = 300_000;
 const BWE_MAX_BPS: u32 = 50_000_000;
 
+const TRENDLINE_WINDOW_SIZE: usize = 20;
+const TRENDLINE_SMOOTHING_COEF: f64 = 0.5;
+const TRENDLINE_THRESHOLD_GAIN: f64 = 5.0;
+const TRENDLINE_MIN_DELTAS: usize = 4;
+const TRENDLINE_OVERUSE_TIME_MS: u64 = 40;
+
 struct HistoryEntry {
     seq: u16,
     packet: Packet,
@@ -106,6 +112,13 @@ pub enum BandwidthUsage {
     Overusing,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RateControlState {
+    Increase,
+    Hold,
+    Decrease,
+}
+
 #[derive(Clone, Copy, Default)]
 struct TwccSentPacket {
     seq: u16,
@@ -121,20 +134,30 @@ struct PacketBurstGroup {
     last_recv_us: i64,
 }
 
-/// Transport-CC delay-gradient congestion controller with loss safety net.
+/// Transport-CC delay-gradient congestion controller (GCC Trendline Filter) with loss safety net.
 pub struct DelayBasedBwe {
     target_bps: u32,
     max_bps: u32,
     sent: Vec<TwccSentPacket>,
     twcc_seen: bool,
+    cur_group: Option<PacketBurstGroup>,
     prev_group: Option<PacketBurstGroup>,
-    trend_ewma: f64,
+    first_arrival_us: Option<i64>,
+    accumulated_delay_ms: f64,
+    smoothed_delay_ms: f64,
+    delay_hist: VecDeque<(f64, f64)>,
+    num_of_deltas: usize,
+    trendline_slope: f64,
+    modified_trend: f64,
     threshold_ms: f64,
+    last_threshold_update_ms: Option<f64>,
     overuse_since: Option<Instant>,
+    rate_state: RateControlState,
     last_increase_at: Option<Instant>,
     last_decrease_at: Option<Instant>,
     ack_window: VecDeque<(i64, usize)>,
     acked_bps: u32,
+    acked_bps_valid: bool,
     last_recv_time_us: Option<i64>,
 }
 
@@ -147,14 +170,24 @@ impl DelayBasedBwe {
             max_bps: clamped_max,
             sent: vec![TwccSentPacket::default(); TWCC_HISTORY_SIZE],
             twcc_seen: false,
+            cur_group: None,
             prev_group: None,
-            trend_ewma: 0.0,
+            first_arrival_us: None,
+            accumulated_delay_ms: 0.0,
+            smoothed_delay_ms: 0.0,
+            delay_hist: VecDeque::with_capacity(TRENDLINE_WINDOW_SIZE + 1),
+            num_of_deltas: 0,
+            trendline_slope: 0.0,
+            modified_trend: 0.0,
             threshold_ms: 12.5,
+            last_threshold_update_ms: None,
             overuse_since: None,
+            rate_state: RateControlState::Increase,
             last_increase_at: None,
             last_decrease_at: None,
             ack_window: VecDeque::with_capacity(256),
             acked_bps: clamped_init,
+            acked_bps_valid: false,
             last_recv_time_us: None,
         }
     }
@@ -199,7 +232,6 @@ impl DelayBasedBwe {
         let mut delta_idx = 0usize;
         let mut lost_count = 0usize;
         let mut recv_count = 0usize;
-        let mut cur_group: Option<PacketBurstGroup> = None;
 
         for (offset, sym) in symbols.into_iter().enumerate() {
             let seq = fb.base_sequence_number.wrapping_add(offset as u16);
@@ -228,7 +260,7 @@ impl DelayBasedBwe {
                         }
                     }
 
-                    match cur_group.as_mut() {
+                    match self.cur_group.as_mut() {
                         Some(g)
                             if (pkt.send_time_us - g.first_send_us).abs()
                                 <= TWCC_BURST_WINDOW_US =>
@@ -237,7 +269,7 @@ impl DelayBasedBwe {
                             g.last_recv_us = recv_time_us;
                         }
                         _ => {
-                            if let Some(finished) = cur_group.replace(PacketBurstGroup {
+                            if let Some(finished) = self.cur_group.replace(PacketBurstGroup {
                                 first_send_us: pkt.send_time_us,
                                 last_send_us: pkt.send_time_us,
                                 last_recv_us: recv_time_us,
@@ -255,17 +287,15 @@ impl DelayBasedBwe {
                 }
             }
         }
-        if let Some(finished) = cur_group {
-            self.update_delay_gradient(finished);
-        }
 
         if let (Some(&(t0, _)), Some(&(t1, _))) = (self.ack_window.front(), self.ack_window.back())
         {
             let span_us = t1 - t0;
-            if span_us >= 200_000 {
+            if span_us >= 100_000 {
                 let total_bytes: usize = self.ack_window.iter().map(|&(_, b)| b).sum();
                 let rate = ((total_bytes as f64 * 8_000_000.0) / (span_us as f64)) as u32;
                 self.acked_bps = rate.clamp(BWE_MIN_BPS, BWE_MAX_BPS);
+                self.acked_bps_valid = true;
             }
         }
 
@@ -286,32 +316,59 @@ impl DelayBasedBwe {
                 {
                     return None;
                 }
+                self.rate_state = RateControlState::Decrease;
                 self.last_decrease_at = Some(now);
-                let ack_cap = ((self.acked_bps as f64) * 0.85) as u32;
+                self.last_increase_at = Some(now);
+                self.overuse_since = None;
                 let self_cut = ((self.target_bps as f64) * 0.85) as u32;
-                self_cut.min(ack_cap.max(BWE_MIN_BPS))
-            }
-            BandwidthUsage::Underusing => return None,
-            BandwidthUsage::Normal => {
-                if self
-                    .last_increase_at
-                    .is_some_and(|t| now.saturating_duration_since(t) < min_interval)
-                {
-                    return None;
-                }
-                if fb_loss < 0.03 && self.target_bps < self.max_bps {
-                    let dt_s = self
-                        .last_increase_at
-                        .map(|t| now.saturating_duration_since(t).as_secs_f64())
-                        .unwrap_or(0.25)
-                        .clamp(0.1, 1.0);
-                    self.last_increase_at = Some(now);
-                    let inc = ((self.target_bps as f64) * 0.08 + 200_000.0) * dt_s;
-                    ((self.target_bps as f64) + inc) as u32
+                if self.acked_bps_valid {
+                    let ack_cap = ((self.acked_bps as f64) * 0.85) as u32;
+                    self_cut.min(ack_cap.max(BWE_MIN_BPS))
                 } else {
-                    return None;
+                    self_cut
                 }
             }
+            BandwidthUsage::Underusing => {
+                self.rate_state = RateControlState::Hold;
+                return None;
+            }
+            BandwidthUsage::Normal => match self.rate_state {
+                RateControlState::Decrease => {
+                    self.rate_state = RateControlState::Hold;
+                    self.last_increase_at = Some(now);
+                    return None;
+                }
+                RateControlState::Hold => {
+                    self.rate_state = RateControlState::Increase;
+                    self.last_increase_at = Some(now);
+                    return None;
+                }
+                RateControlState::Increase => {
+                    if self
+                        .last_increase_at
+                        .is_some_and(|t| now.saturating_duration_since(t) < min_interval)
+                    {
+                        return None;
+                    }
+                    if fb_loss < 0.03 && self.target_bps < self.max_bps {
+                        let dt_s = self
+                            .last_increase_at
+                            .map(|t| now.saturating_duration_since(t).as_secs_f64())
+                            .unwrap_or(0.25)
+                            .clamp(0.1, 1.0);
+                        self.last_increase_at = Some(now);
+                        let inc = ((self.target_bps as f64) * 0.08 + 150_000.0) * dt_s;
+                        let mut candidate = ((self.target_bps as f64) + inc) as u32;
+                        if self.acked_bps_valid {
+                            let ack_ceil = ((self.acked_bps as f64) * 1.5 + 1_000_000.0) as u32;
+                            candidate = candidate.min(ack_ceil);
+                        }
+                        candidate
+                    } else {
+                        return None;
+                    }
+                }
+            },
         }
         .clamp(BWE_MIN_BPS, self.max_bps);
 
@@ -330,6 +387,7 @@ impl DelayBasedBwe {
                 self.target_bps =
                     ((self.target_bps as f64 * factor) as u32).clamp(BWE_MIN_BPS, self.max_bps);
                 self.last_decrease_at = Some(now);
+                self.rate_state = RateControlState::Decrease;
             }
         } else if !self.twcc_seen && loss < 0.03 && self.target_bps < self.max_bps {
             let can_inc = self
@@ -354,38 +412,96 @@ impl DelayBasedBwe {
     }
 
     fn update_delay_gradient(&mut self, group: PacketBurstGroup) {
+        let first_arr = *self.first_arrival_us.get_or_insert(group.last_recv_us);
         if let Some(prev) = self.prev_group.replace(group) {
             let send_delta_ms = (group.last_send_us - prev.last_send_us) as f64 / 1000.0;
             let recv_delta_ms = (group.last_recv_us - prev.last_recv_us) as f64 / 1000.0;
             let delay_delta_ms = recv_delta_ms - send_delta_ms;
-            if delay_delta_ms.is_finite() && delay_delta_ms.abs() <= 2000.0 {
-                self.trend_ewma = 0.85 * self.trend_ewma + 0.15 * delay_delta_ms;
-                let k = if self.trend_ewma.abs() < self.threshold_ms {
-                    0.008
-                } else {
-                    0.02
-                };
-                self.threshold_ms = (self.threshold_ms
-                    + k * (self.trend_ewma.abs() - self.threshold_ms))
-                    .clamp(6.0, 40.0);
+            if !delay_delta_ms.is_finite() || delay_delta_ms.abs() > 2000.0 {
+                return;
+            }
+
+            self.accumulated_delay_ms += delay_delta_ms;
+            self.smoothed_delay_ms = TRENDLINE_SMOOTHING_COEF * self.smoothed_delay_ms
+                + (1.0 - TRENDLINE_SMOOTHING_COEF) * self.accumulated_delay_ms;
+
+            let arrival_rel_ms = (group.last_recv_us - first_arr) as f64 / 1000.0;
+            self.delay_hist
+                .push_back((arrival_rel_ms, self.smoothed_delay_ms));
+            if self.delay_hist.len() > TRENDLINE_WINDOW_SIZE {
+                self.delay_hist.pop_front();
+            }
+            self.num_of_deltas = self.num_of_deltas.saturating_add(1);
+
+            if self.delay_hist.len() >= TRENDLINE_MIN_DELTAS {
+                self.trendline_slope = linear_fit_slope(&self.delay_hist);
+                let count_factor = self.num_of_deltas.min(60) as f64;
+                self.modified_trend =
+                    count_factor * self.trendline_slope * TRENDLINE_THRESHOLD_GAIN;
+
+                if self.modified_trend.abs() <= self.threshold_ms + 15.0 {
+                    let dt_ms = self
+                        .last_threshold_update_ms
+                        .map(|prev_ms| (arrival_rel_ms - prev_ms).clamp(1.0, 100.0))
+                        .unwrap_or(16.7);
+                    let k = if self.modified_trend.abs() < self.threshold_ms {
+                        0.01
+                    } else {
+                        0.001
+                    };
+                    self.threshold_ms = (self.threshold_ms
+                        + k * (self.modified_trend.abs() - self.threshold_ms) * (dt_ms / 16.0))
+                        .clamp(6.0, 20.0);
+                }
+                self.last_threshold_update_ms = Some(arrival_rel_ms);
             }
         }
     }
 
     fn classify_usage(&mut self, now: Instant) -> BandwidthUsage {
-        if self.trend_ewma > self.threshold_ms {
+        if self.modified_trend > self.threshold_ms && self.trendline_slope > 0.0 {
             let start = *self.overuse_since.get_or_insert(now);
-            if now.saturating_duration_since(start) >= Duration::from_millis(80) {
+            if now.saturating_duration_since(start)
+                >= Duration::from_millis(TRENDLINE_OVERUSE_TIME_MS)
+            {
                 return BandwidthUsage::Overusing;
             }
             BandwidthUsage::Normal
-        } else if self.trend_ewma < -self.threshold_ms {
+        } else if self.modified_trend < -self.threshold_ms {
             self.overuse_since = None;
             BandwidthUsage::Underusing
         } else {
             self.overuse_since = None;
             BandwidthUsage::Normal
         }
+    }
+}
+
+fn linear_fit_slope(points: &VecDeque<(f64, f64)>) -> f64 {
+    let n = points.len() as f64;
+    if n < 2.0 {
+        return 0.0;
+    }
+    let mut sum_x = 0.0;
+    let mut sum_y = 0.0;
+    for &(x, y) in points {
+        sum_x += x;
+        sum_y += y;
+    }
+    let mean_x = sum_x / n;
+    let mean_y = sum_y / n;
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for &(x, y) in points {
+        let dx = x - mean_x;
+        let dy = y - mean_y;
+        num += dx * dy;
+        den += dx * dx;
+    }
+    if den > 1e-6 {
+        num / den
+    } else {
+        0.0
     }
 }
 
@@ -564,9 +680,9 @@ mod tests {
         let mut bwe = DelayBasedBwe::new(10_000_000, 15_000_000);
         let t0 = Instant::now();
 
-        // Feed 10 bursts 20ms apart at send side, but arriving 45ms apart (positive queue growth)
+        // Feed bursts 20ms apart at send side, arriving 32ms apart (positive queue growth)
         let mut seq = 1u16;
-        for step in 0..10 {
+        for step in 0..14 {
             let send_us = step as i64 * 20_000;
             let base_seq = seq;
             bwe.record_sent(seq, send_us, 1200);
@@ -574,10 +690,13 @@ mod tests {
             bwe.record_sent(seq, send_us + 500, 1200);
             seq = seq.wrapping_add(1);
 
+            let arr_us = step as i64 * 32_000;
+            let ref_units = (arr_us / 64_000) as u32;
+            let first_delta = ((arr_us - ref_units as i64 * 64_000) / 250) * 250;
             let fb = TransportLayerCc {
                 base_sequence_number: base_seq,
                 packet_status_count: 2,
-                reference_time: (step as u32 * 45_000 / 64_000) + 1,
+                reference_time: ref_units,
                 packet_chunks: vec![PacketStatusChunk::RunLengthChunk(RunLengthChunk {
                     type_tcc: StatusChunkTypeTcc::RunLengthChunk,
                     packet_status_symbol: SymbolTypeTcc::PacketReceivedSmallDelta,
@@ -586,7 +705,7 @@ mod tests {
                 recv_deltas: vec![
                     RecvDelta {
                         type_tcc_packet: SymbolTypeTcc::PacketReceivedSmallDelta,
-                        delta: if step == 0 { 0 } else { 45_000 },
+                        delta: first_delta,
                     },
                     RecvDelta {
                         type_tcc_packet: SymbolTypeTcc::PacketReceivedSmallDelta,
@@ -595,7 +714,7 @@ mod tests {
                 ],
                 ..Default::default()
             };
-            let _ = bwe.on_twcc_feedback(&fb, t0 + Duration::from_millis(step as u64 * 45));
+            let _ = bwe.on_twcc_feedback(&fb, t0 + Duration::from_millis(step as u64 * 32));
         }
         assert!(
             bwe.target_bps() < 10_000_000,
@@ -604,16 +723,19 @@ mod tests {
         );
         let cut_bps = bwe.target_bps();
 
-        // Now send clean zero-queue-growth bursts -> Normal ramp back up
-        for step in 10..20 {
+        // Now send clean bursts (20ms send == 20ms arrival) -> Hold -> Increase -> ramp up
+        for step in 14..70 {
             let send_us = step as i64 * 20_000;
             let base_seq = seq;
             bwe.record_sent(seq, send_us, 1200);
             seq = seq.wrapping_add(1);
+            let arr_us = 13 * 32_000 + (step as i64 - 13) * 20_000;
+            let ref_units = (arr_us / 64_000) as u32;
+            let first_delta = ((arr_us - ref_units as i64 * 64_000) / 250) * 250;
             let fb = TransportLayerCc {
                 base_sequence_number: base_seq,
                 packet_status_count: 1,
-                reference_time: ((step as u32 * 20_000 + 250_000) / 64_000) + 1,
+                reference_time: ref_units,
                 packet_chunks: vec![PacketStatusChunk::RunLengthChunk(RunLengthChunk {
                     type_tcc: StatusChunkTypeTcc::RunLengthChunk,
                     packet_status_symbol: SymbolTypeTcc::PacketReceivedSmallDelta,
@@ -621,17 +743,249 @@ mod tests {
                 })],
                 recv_deltas: vec![RecvDelta {
                     type_tcc_packet: SymbolTypeTcc::PacketReceivedSmallDelta,
-                    delta: 5_000,
+                    delta: first_delta,
                 }],
                 ..Default::default()
             };
-            let _ = bwe.on_twcc_feedback(&fb, t0 + Duration::from_millis(500 + step as u64 * 50));
+            let _ = bwe.on_twcc_feedback(&fb, t0 + Duration::from_millis(500 + step as u64 * 25));
         }
         assert!(
             bwe.target_bps() > cut_bps,
             "expected normal ramp above {}, got {}",
             cut_bps,
             bwe.target_bps()
+        );
+    }
+
+    struct SimStats {
+        final_bps: u32,
+        min_bps: u32,
+        steady_avg_bps: u32,
+        max_queue_delay_ms: f64,
+    }
+
+    fn simulate_60fps_link(
+        link_bps: u32,
+        initial_bps: u32,
+        max_bps: u32,
+        duration_sec: u32,
+    ) -> SimStats {
+        let mut bwe = DelayBasedBwe::new(initial_bps, max_bps);
+        let t0 = Instant::now();
+        let total_us = duration_sec as i64 * 1_000_000;
+        let frame_step_us: i64 = 16_667;
+        let one_way_prop_us: i64 = 20_000;
+        let pkt_bytes: usize = 1200;
+
+        let mut twcc_seq: u16 = 1;
+        let mut bottle_free_us: i64 = 0;
+        let mut max_queue_delay_ms: f64 = 0.0;
+        let mut min_bps = initial_bps;
+        let mut steady_samples: Vec<u32> = Vec::new();
+
+        // Pending packets arriving at receiver: (twcc_seq, arrival_us)
+        let mut rx_arrivals: VecDeque<(u16, i64)> = VecDeque::new();
+        // Pending TWCC feedback packets arriving back at sender: (deliver_us, TransportLayerCc)
+        let mut pending_fbs: VecDeque<(i64, TransportLayerCc)> = VecDeque::new();
+        let mut next_fb_us: i64 = 50_000;
+
+        for frame_idx in 0..(total_us / frame_step_us) {
+            let frame_send_us = frame_idx * frame_step_us;
+
+            // Deliver any TWCC feedback packets that have arrived at the sender by frame_send_us
+            while let Some((deliver_us, _)) = pending_fbs.front() {
+                if *deliver_us <= frame_send_us {
+                    let (d_us, fb) = pending_fbs.pop_front().unwrap();
+                    let _ = bwe.on_twcc_feedback(&fb, t0 + Duration::from_micros(d_us as u64));
+                    min_bps = min_bps.min(bwe.target_bps());
+                } else {
+                    break;
+                }
+            }
+
+            if frame_send_us >= total_us / 2 {
+                steady_samples.push(bwe.target_bps());
+            }
+
+            // Emit one 60 fps frame worth of RTP packets at current bwe.target_bps()
+            let frame_bytes = ((bwe.target_bps() as usize) / 8 / 60).max(pkt_bytes);
+            let mut remaining = frame_bytes;
+            while remaining > 0 {
+                let sz = remaining.min(pkt_bytes);
+                remaining -= sz;
+                let seq = twcc_seq;
+                twcc_seq = twcc_seq.wrapping_add(1);
+                bwe.record_sent(seq, frame_send_us, sz);
+
+                let ser_us = ((sz as f64 * 8_000_000.0) / (link_bps as f64)).ceil() as i64;
+                let start_tx_us = bottle_free_us.max(frame_send_us);
+                let finish_tx_us = start_tx_us + ser_us;
+                bottle_free_us = finish_tx_us;
+
+                let queue_delay_ms = (finish_tx_us - frame_send_us) as f64 / 1000.0;
+                if queue_delay_ms > max_queue_delay_ms {
+                    max_queue_delay_ms = queue_delay_ms;
+                }
+
+                let arr_us = finish_tx_us + one_way_prop_us;
+                rx_arrivals.push_back((seq, arr_us));
+            }
+
+            // Emit TWCC feedback every 50ms of receiver time
+            while next_fb_us <= frame_send_us + one_way_prop_us + 50_000 {
+                let mut batch: Vec<(u16, i64)> = Vec::new();
+                while let Some(&(_, arr_us)) = rx_arrivals.front() {
+                    if arr_us <= next_fb_us {
+                        batch.push(rx_arrivals.pop_front().unwrap());
+                    } else {
+                        break;
+                    }
+                }
+                if !batch.is_empty() {
+                    let base_seq = batch[0].0;
+                    let first_arr = batch[0].1;
+                    let ref_units = (first_arr / 64_000) as u32;
+                    let mut prev_q_us = ref_units as i64 * 64_000;
+                    let mut deltas = Vec::with_capacity(batch.len());
+                    let mut last_seq = base_seq;
+                    let mut syms: Vec<SymbolTypeTcc> = Vec::with_capacity(batch.len());
+
+                    for (idx, (seq, arr_us)) in batch.into_iter().enumerate() {
+                        if idx > 0 {
+                            let gap = seq.wrapping_sub(last_seq.wrapping_add(1));
+                            for _ in 0..gap {
+                                syms.push(SymbolTypeTcc::PacketNotReceived);
+                            }
+                        }
+                        let q_us = (arr_us / 250) * 250;
+                        let delta_us = q_us - prev_q_us;
+                        prev_q_us = q_us;
+                        let sym = if (0..=63_750).contains(&delta_us) {
+                            SymbolTypeTcc::PacketReceivedSmallDelta
+                        } else {
+                            SymbolTypeTcc::PacketReceivedLargeDelta
+                        };
+                        syms.push(sym);
+                        deltas.push(RecvDelta {
+                            type_tcc_packet: sym,
+                            delta: delta_us,
+                        });
+                        last_seq = seq;
+                    }
+
+                    let fb = TransportLayerCc {
+                        base_sequence_number: base_seq,
+                        packet_status_count: syms.len() as u16,
+                        reference_time: ref_units,
+                        packet_chunks: vec![PacketStatusChunk::StatusVectorChunk(
+                            StatusVectorChunk {
+                                type_tcc: StatusChunkTypeTcc::StatusVectorChunk,
+                                symbol_size: SymbolSizeTypeTcc::TwoBit,
+                                symbol_list: syms,
+                            },
+                        )],
+                        recv_deltas: deltas,
+                        ..Default::default()
+                    };
+                    pending_fbs.push_back((next_fb_us + one_way_prop_us, fb));
+                }
+                next_fb_us += 50_000;
+            }
+        }
+
+        let steady_avg_bps = if steady_samples.is_empty() {
+            bwe.target_bps()
+        } else {
+            let sum: u64 = steady_samples.iter().map(|&v| v as u64).sum();
+            (sum / steady_samples.len() as u64) as u32
+        };
+
+        SimStats {
+            final_bps: bwe.target_bps(),
+            min_bps,
+            steady_avg_bps,
+            max_queue_delay_ms,
+        }
+    }
+
+    #[test]
+    fn twcc_60fps_10mbps_link_drops_below_link_and_bounds_queue_under_200ms() {
+        let stats = simulate_60fps_link(10_000_000, 15_000_000, 15_000_000, 10);
+        assert!(
+            stats.min_bps < 10_000_000 && stats.steady_avg_bps < 10_000_000,
+            "10 Mbps link: min={} steady_avg={} final={} queue={:.1}ms",
+            stats.min_bps,
+            stats.steady_avg_bps,
+            stats.final_bps,
+            stats.max_queue_delay_ms
+        );
+        assert!(
+            stats.max_queue_delay_ms < 200.0,
+            "10 Mbps link queue delay {:.1}ms >= 200ms",
+            stats.max_queue_delay_ms
+        );
+        assert!(
+            stats.steady_avg_bps >= 6_500_000,
+            "10 Mbps link underutilized: steady_avg={}",
+            stats.steady_avg_bps
+        );
+    }
+
+    #[test]
+    fn twcc_60fps_12mbps_link_drops_below_link_and_bounds_queue_under_200ms() {
+        let stats = simulate_60fps_link(12_000_000, 15_000_000, 15_000_000, 10);
+        assert!(
+            stats.min_bps < 12_000_000 && stats.steady_avg_bps < 12_000_000,
+            "12 Mbps link: min={} steady_avg={} final={} queue={:.1}ms",
+            stats.min_bps,
+            stats.steady_avg_bps,
+            stats.final_bps,
+            stats.max_queue_delay_ms
+        );
+        assert!(
+            stats.max_queue_delay_ms < 200.0,
+            "12 Mbps link queue delay {:.1}ms >= 200ms",
+            stats.max_queue_delay_ms
+        );
+        assert!(
+            stats.steady_avg_bps >= 8_000_000,
+            "12 Mbps link underutilized: steady_avg={}",
+            stats.steady_avg_bps
+        );
+    }
+
+    #[test]
+    fn twcc_60fps_14mbps_link_drops_below_link_and_bounds_queue_under_200ms() {
+        let stats = simulate_60fps_link(14_000_000, 15_000_000, 15_000_000, 10);
+        assert!(
+            stats.min_bps < 14_000_000 && stats.steady_avg_bps < 14_000_000,
+            "14 Mbps link: min={} steady_avg={} final={} queue={:.1}ms",
+            stats.min_bps,
+            stats.steady_avg_bps,
+            stats.final_bps,
+            stats.max_queue_delay_ms
+        );
+        assert!(
+            stats.max_queue_delay_ms < 200.0,
+            "14 Mbps link queue delay {:.1}ms >= 200ms",
+            stats.max_queue_delay_ms
+        );
+        assert!(
+            stats.steady_avg_bps >= 9_500_000,
+            "14 Mbps link underutilized: steady_avg={}",
+            stats.steady_avg_bps
+        );
+    }
+
+    #[test]
+    fn twcc_60fps_20mbps_unconstrained_link_stays_at_15mbps() {
+        let stats = simulate_60fps_link(20_000_000, 15_000_000, 15_000_000, 10);
+        assert_eq!(stats.final_bps, 15_000_000);
+        assert_eq!(stats.min_bps, 15_000_000);
+        assert!(
+            stats.max_queue_delay_ms < 25.0,
+            "20 Mbps unconstrained queue delay {:.1}ms too high",
+            stats.max_queue_delay_ms
         );
     }
 
